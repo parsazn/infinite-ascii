@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Infinite ASCII Art</title>
+<style>
+  :root { --bg: #0b0b10; --fg: #8affc1; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    background: #05050a;
+    color: var(--fg);
+    font-family: "Menlo", "Consolas", monospace;
+  }
+  body { overflow-x: hidden; }
+  header {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    padding: 10px 16px;
+    background: rgba(8,8,14,0.55);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    font-size: 13px;
+    z-index: 10;
+  }
+  header b { color: #fff; }
+  header .hint { color: var(--fg); opacity: 0.6; }
+  #scene { color: #cfd; opacity: 0.75; margin-left: auto; letter-spacing: 2px; font-size: 11px; text-transform: uppercase; }
+  button {
+    background: rgba(255,255,255,0.06);
+    color: var(--fg);
+    border: 1px solid rgba(255,255,255,0.12);
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+  }
+  button:hover { background: rgba(255,255,255,0.12); }
+  /* One full-screen canvas; the page under it only exists to scroll. */
+  #cv {
+    position: fixed;
+    top: 0; left: 0;
+    pointer-events: none;
+  }
+  #spacer { width: 1px; }
+  @media (max-width: 600px) { header .hint { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <b>∞ ASCII</b>
+  <span class="hint">scroll down forever — scroll up to rewind</span>
+  <button id="palette">palette</button>
+  <button id="save">save view</button>
+  <span id="scene"></span>
+</header>
+<canvas id="cv"></canvas>
+<div id="spacer"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------------------------------------------------------------- math
+  function rng(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+  function hash(a, b, c) {
+    let h = (a * 374761393 + b * 668265263 + c * 2147483647) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const mod = (a, n) => ((a % n) + n) % n;
+  const smooth = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+  function vnoise(x, y, s) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = hash(xi, yi, s), b = hash(xi + 1, yi, s);
+    const c = hash(xi, yi + 1, s), d = hash(xi + 1, yi + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  function fbm(x, y, s) {
+    return vnoise(x, y, s) * 0.5 + vnoise(x * 2.03, y * 2.03, s + 1) * 0.3 + vnoise(x * 4.01, y * 4.01, s + 2) * 0.2;
+  }
+
+  // Colour scratch: grad()/hsl() write here.
+  let gr = 0, gg = 0, gb = 0;
+  function grad(s, v) {
+    if (v <= s[0]) { gr = s[1]; gg = s[2]; gb = s[3]; return; }
+    for (let i = 4; i < s.length; i += 4) {
+      if (v <= s[i]) {
+        const u = (v - s[i - 4]) / (s[i] - s[i - 4]);
+        gr = mix(s[i - 3], s[i + 1], u); gg = mix(s[i - 2], s[i + 2], u); gb = mix(s[i - 1], s[i + 3], u);
+        return;
+      }
+    }
+    const n = s.length; gr = s[n - 3]; gg = s[n - 2]; gb = s[n - 1];
+  }
+  function hsl(h, s, l) {
+    h = mod(h, 360) / 60;
+    const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs((h % 2) - 1)), m = l - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (h < 1) { r = c; g = x; } else if (h < 2) { r = x; g = c; } else if (h < 3) { g = c; b = x; }
+    else if (h < 4) { g = x; b = c; } else if (h < 5) { r = x; b = c; } else { r = c; b = x; }
+    gr = (r + m) * 255; gg = (g + m) * 255; gb = (b + m) * 255;
+  }
+
+  // ---------------------------------------------------------------- grid + cell output
+  const ASP = 2;          // one row is about two columns tall
+  let W = 110, H = 44, N = W * H;
+  let OV_CH, OV_F, GL;    // overlay chars, overlay colours, glow light
+  let A, B, OUT;          // scene buffers
+  function makeBuf() { return { ch: new Uint16Array(N), f: new Uint8ClampedArray(N * 3), b: new Float32Array(N * 3) }; }
+  function alloc(w, h) {
+    W = w; H = h; N = W * H;
+    OV_CH = new Uint16Array(N); OV_F = new Uint8ClampedArray(N * 3); GL = new Float32Array(N * 3);
+    A = makeBuf(); B = makeBuf(); OUT = makeBuf();
+  }
+
+  // The cell being painted.
+  let oc = 32, ofr = 0, ofg = 0, ofb = 0, obr = 0, obg = 0, obb = 0;
+  function put(c, r, g, b) { oc = c.charCodeAt(0); ofr = r; ofg = g; ofb = b; }
+  function bgc(r, g, b) { obr = r; obg = g; obb = b; }
+  function addBg(r, g, b, a) { obr += r * a; obg += g * a; obb += b * a; }
+
+  // Overlay: particles and sprites stamped once per frame.
+  function ovPut(x, y, c, r, g, b) {
+    x = Math.round(x); y = Math.round(y);
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = y * W + x;
+    OV_CH[i] = c.charCodeAt(0);
+    OV_F[i * 3] = r; OV_F[i * 3 + 1] = g; OV_F[i * 3 + 2] = b;
+  }
+  function ovText(x, y, str, r, g, b) { for (let i = 0; i < str.length; i++) if (str[i] !== " ") ovPut(x + i, y, str[i], r, g, b); }
+  function glow(x, y, rad, r, g, b, a) {
+    rad = Math.ceil(rad);
+    const ry = Math.ceil(rad / ASP), xi = Math.round(x), yi = Math.round(y);
+    for (let dy = -ry; dy <= ry; dy++) {
+      const yy = yi + dy; if (yy < 0 || yy >= H) continue;
+      for (let dx = -rad; dx <= rad; dx++) {
+        const xx = xi + dx; if (xx < 0 || xx >= W) continue;
+        const d = Math.hypot(dx, dy * ASP) / rad; if (d >= 1) continue;
+        const f = (1 - d) * (1 - d) * a, j = (yy * W + xx) * 3;
+        GL[j] += r * f; GL[j + 1] += g * f; GL[j + 2] += b * f;
+      }
+    }
+  }
+  // Sprite = rows of chars + same-shaped mask of palette keys.
+  function ovSprite(sp, x0, y0, pal, dim = 1) {
+    x0 = Math.round(x0); y0 = Math.round(y0);
+    for (let r = 0; r < sp.rows.length; r++) {
+      const row = sp.rows[r], m = sp.mask[r] || "";
+      for (let c = 0; c < row.length; c++) {
+        if (row[c] === " ") continue;
+        const col = pal[m[c]] || pal.d;
+        ovPut(x0 + c, y0 + r, row[c], col[0] * dim, col[1] * dim, col[2] * dim);
+      }
+    }
+  }
+  function slopeChar(f, X, k) {
+    const d = f(X + 1, k) - f(X - 1, k);
+    return d > 0.7 ? "\\" : d < -0.7 ? "/" : "_";
+  }
+
+  const GLYPHS = " .:-=+*#%@";
+
+  // ================================================================ SCENES
+
+  // ---------- 1. moonlit sea: moon, clouds, lighthouse beam, sailboat, shooting stars
+  const SKY_NIGHT = [0, 5, 7, 24, 0.55, 16, 20, 58, 0.85, 50, 34, 84, 1, 92, 52, 104];
+  const SEA_BG = [0, 30, 32, 70, 0.12, 10, 26, 56, 1, 2, 6, 16];
+  const BOAT = {
+    rows: ["     |\\     ", "     | \\    ", "     |  \\   ", "     |___\\  ", " \\_________/"],
+    mask: ["     ms     ", "     m s    ", "     m  s   ", "     mssss  ", " hhhhhhhhhhh"],
+  };
+  const BOAT_PAL = { m: [150, 110, 80], s: [245, 235, 210], h: [170, 95, 60], d: [200, 200, 200] };
+  const LIGHT = {
+    rows: ["    ^    ", "   [*]   ", "   |=|   ", "   |#|   ", "   |=|   ", "   |#|   ", "  /###\\  ", ".%%%%%%%."],
+    mask: ["    r    ", "   wyw   ", "   wWw   ", "   wRw   ", "   wWw   ", "   wRw   ", "  wRRRw  ", "kkkkkkkkk"],
+  };
+  const LIGHT_PAL = { r: [200, 60, 50], y: [255, 240, 150], w: [215, 215, 225], W: [245, 245, 250], R: [215, 55, 55], k: [80, 80, 100], d: [200, 200, 200] };
+
+  function shootingStar(t, k, per, col) {
+    const ph = mod(t, per), n = Math.floor(t / per);
+    if (ph > 1.6) return;
+    const x0 = W * (0.1 + 0.5 * hash(n, 5, k)), y0 = H * (0.04 + 0.14 * hash(n, 6, k));
+    const hx = x0 + ph * W * 0.28, hy = y0 + ph * H * 0.1;
+    for (let i = 0; i < 16; i++) {
+      const a = 1 - i / 16;
+      ovPut(hx - i, hy - i * 0.36, i === 0 ? "*" : i < 4 ? "=" : "-", col[0] * a, col[1] * a, col[2] * a);
+    }
+    glow(hx, hy, 5, col[0], col[1], col[2], 0.5);
+  }
+
+  const ocean = {
+    name: "moonlit sea",
+    prep(t, k) {
+      const s = { t, k };
+      s.hz = Math.floor(H * 0.46);
+      s.mx = W * (0.2 + 0.25 * hash(k, 1, 1)); s.my = H * 0.17; s.mr = Math.max(2.5, H * 0.075) * ASP;
+      const bx = mod(t * 2.4 + hash(k, 2, 2) * W, W + 30) - 15;
+      const bob = Math.round(Math.sin(t * 2) * 0.6);
+      ovSprite(BOAT, bx, s.hz + Math.max(2, Math.floor(H * 0.08)) + bob - 4, BOAT_PAL);
+      s.lx = W - 10; s.ly = s.hz - 6;
+      ovSprite(LIGHT, s.lx - 4, s.ly - 1, LIGHT_PAL);
+      glow(s.lx, s.ly, 8, 255, 220, 120, 0.7);
+      s.beam = t * 0.8;
+      shootingStar(t, k, 6, [230, 240, 255]);
+      return s;
+    },
+    beam(x, y, s) {
+      const sb = Math.sin(s.beam), dir = sb > 0 ? Math.PI : 0, L = W * 0.95 * Math.abs(sb);
+      const dx = x - s.lx, dy = (y - s.ly) * ASP, d = Math.hypot(dx, dy);
+      if (d < 1 || d > L) return;
+      let a = Math.atan2(dy, dx) - dir; a = Math.atan2(Math.sin(a), Math.cos(a));
+      const w = 0.08;
+      if (Math.abs(a) < w) addBg(120, 100, 55, (1 - Math.abs(a) / w) * (1 - d / L) * 0.9);
+    },
+    cell(x, y, s) {
+      const t = s.t;
+      const dx = x - s.mx, d = Math.hypot(dx, (y - s.my) * ASP);
+      const mg = Math.exp(-d / (s.mr * 2.2));
+      if (y < s.hz) {
+        grad(SKY_NIGHT, y / s.hz); bgc(gr, gg, gb);
+        addBg(80, 80, 70, mg * 0.9);
+        this.beam(x, y, s);
+        if (d < s.mr) {
+          const l = d / s.mr, cr = vnoise(x * 0.45 + 3, y * 0.9, s.k), sh = 1 - cr * 0.35 - l * l * 0.25;
+          put(l > 0.82 ? "O" : cr > 0.58 ? "o" : "@", 255 * sh, 246 * sh, 218 * sh);
+          return;
+        }
+        const c = fbm(x * 0.03 + t * 0.08, y * 0.17, s.k + 3);
+        if (c > 0.6) {
+          const a = clamp((c - 0.6) / 0.15, 0, 1);
+          put(a > 0.6 ? "~" : "-", (70 + 150 * mg) * (0.5 + a * 0.5), (60 + 150 * mg) * (0.5 + a * 0.5), (110 + 120 * mg) * (0.5 + a * 0.5));
+          addBg(40 + 60 * mg, 35 + 60 * mg, 70 + 50 * mg, a * 0.35);
+          return;
+        }
+        const st = hash(x, y, s.k);
+        if (st > 0.982 && mg < 0.45) {
+          const tw = 0.5 + 0.5 * Math.sin(t * 3 + st * 900);
+          put(st > 0.996 ? "*" : st > 0.99 ? "+" : ".", 180 + 75 * tw, 190 + 65 * tw, 255 * (0.7 + 0.3 * tw));
+        }
+        return;
+      }
+      const depth = y - s.hz + 1;
+      grad(SEA_BG, (y - s.hz) / (H - s.hz)); bgc(gr, gg, gb);
+      const xs = x / (0.4 + depth * 0.12);
+      const v = Math.sin(xs * 0.9 + t * 1.6 + depth * 0.8) + 0.6 * Math.sin(xs * 0.37 - t * 1.1 + depth * 0.35) + 0.3 * Math.sin(xs * 2.1 + t * 2.7);
+      const rw = 1.5 + depth * 0.45;
+      addBg(70, 60, 30, Math.exp(-Math.abs(dx) / rw) * 0.45);
+      if (Math.abs(dx) < rw && Math.sin(t * 4 + depth * 1.7 + x * 1.3) > 0.15) {
+        put(v > 0.4 ? "*" : v > -0.4 ? "=" : "-", 255, 225, 150);
+        return;
+      }
+      if (v > 1.35) { put("^", 215, 235, 255); return; }
+      const SEA = " .-~=", n = clamp((v + 1.9) / 3.8, 0, 0.999);
+      const ch = SEA[Math.floor(n * SEA.length)];
+      if (ch !== " ") put(ch, mix(30, 110, n), mix(70, 185, n), mix(130, 235, n));
+    },
+  };
+
+  // ---------- 2. sunset forest: striped sun, layered mountains, fog, fireflies, birds
+  const DUSK = [0, 30, 12, 55, 0.3, 95, 35, 95, 0.5, 220, 90, 90, 0.62, 255, 170, 100, 1, 255, 200, 120];
+  const SUNG = [0, 255, 230, 120, 0.5, 255, 150, 90, 1, 240, 70, 120];
+  const FLOWERS = [[255, 90, 110], [255, 220, 90], [230, 140, 255], [255, 255, 255]];
+
+  function treeAt(X, y, spacing, hMin, hMax, seed, ground, t, far) {
+    const cell = Math.floor(X / spacing);
+    for (const k of [cell - 1, cell, cell + 1]) {
+      const r = hash(k, 7, seed);
+      if (r < 0.25) continue;
+      const h = hMin + Math.floor(r * (hMax - hMin));
+      const cx = k * spacing + spacing / 2 + (hash(k, 3, seed) - 0.5) * spacing * 0.4;
+      const top = ground - h;
+      if (y < top) continue;
+      const trunkTop = ground - Math.max(2, Math.floor(h * 0.25));
+      if (y < trunkTop) {
+        const sway = Math.sin(t * 1.5 + k) * (trunkTop - y) * 0.04;
+        const dx = X - cx - sway, w = (y - top) * 0.55 + 0.5;
+        if (Math.abs(dx) <= w) {
+          if (far) return "^";
+          if (Math.abs(dx) > w - 1) return dx < 0 ? "/" : "\\";
+          return "#";
+        }
+      } else if (!far && Math.abs(X - cx) < 0.8) {
+        return "|";
+      }
+    }
+    return null;
+  }
+  function birds(t, k, n, y0, y1, col) {
+    for (let i = 0; i < n; i++) {
+      const bx = mod(hash(i, 1, k + 50) * W - t * (3 + hash(i, 2, k) * 2), W + 10) - 5;
+      const by = y0 + hash(i, 3, k) * (y1 - y0) + Math.sin(t * 1.5 + i) * 0.8;
+      ovPut(bx, by, Math.sin(t * 6 + i * 2) > 0 ? "v" : "-", col[0], col[1], col[2]);
+    }
+  }
+
+  const forest = {
+    name: "sunset forest",
+    prep(t, k) {
+      const s = { t, k };
+      s.ground = H - Math.max(3, Math.floor(H * 0.08));
+      s.sx = W * 0.5; s.sy = H * 0.46; s.sr = H * 0.2;
+      s.fogY = s.ground - H * 0.2;
+      s.nsp = Math.max(13, Math.round(H * 0.3)); s.nh0 = Math.floor(H * 0.27); s.nh1 = Math.floor(H * 0.5);
+      s.fsp = Math.max(7, Math.round(H * 0.16)); s.fh0 = Math.floor(H * 0.11); s.fh1 = Math.floor(H * 0.25);
+      const n = Math.floor((W * H) / 200);
+      for (let i = 0; i < n; i++) {
+        const fx = hash(i, 1, k) * W + Math.sin(t * 0.6 + i) * 5;
+        const fy = H * 0.52 + hash(i, 2, k) * (s.ground - H * 0.52) + Math.cos(t * 0.8 + i * 1.3) * 2;
+        const b = Math.max(0, Math.sin(t * 2.2 + i * 7.1));
+        if (b < 0.15) continue;
+        ovPut(fx, fy, b > 0.7 ? "*" : "+", 200 + 55 * b, 255 * b, 120 * b);
+        glow(fx, fy, 5, 150, 210, 60, b * 0.55);
+      }
+      birds(t, k, 6, H * 0.12, H * 0.3, [45, 20, 50]);
+      return s;
+    },
+    rNear(X, k) { return H * (0.2 + 0.05 * Math.sin(X * 0.06 + k * 3) + 0.035 * Math.sin(X * 0.17 + k)); },
+    rFar(X, k) { return H * (0.33 + 0.08 * Math.sin(X * 0.04 + k) + 0.05 * Math.sin(X * 0.11 + k * 2)); },
+    cell(x, y, s) {
+      const t = s.t, g = s.ground;
+      const fog = Math.exp(-Math.pow((y - s.fogY) / (H * 0.07), 2)) * 0.5;
+      if (y >= g) {
+        bgc(14, 26, 20);
+        const h = hash(Math.floor(x + t * 10), y, s.k);
+        if (h > 0.985) { const c = FLOWERS[Math.floor(h * 1000) % FLOWERS.length]; put("*", c[0], c[1], c[2]); }
+        else put(h > 0.7 ? '"' : h > 0.4 ? "," : ".", 50 + 40 * h, 110 + 50 * h, 60);
+        return;
+      }
+      let c = treeAt(x + t * 10, y, s.nsp, s.nh0, s.nh1, s.k, g, t, false);
+      if (c) {
+        bgc(10, 24, 18);
+        if (c === "|") put(c, 100, 65, 45);
+        else if (c === "#") put(c, 30 + 25 * hash(x, y, 3), 70 + 35 * hash(x, y, 4), 45);
+        else put(c, 200, 140, 100);
+        return;
+      }
+      c = treeAt(x + t * 4, y, s.fsp, s.fh0, s.fh1, s.k + 99, g, t, true);
+      if (c) { bgc(48, 28, 62); addBg(150, 90, 140, fog); put(c, 100, 60, 115); return; }
+      const NX = x + t * 2, MX = x + t * 0.8;
+      const yN = g - this.rNear(NX, s.k), yF = g - this.rFar(MX, s.k);
+      if (y >= yN) {
+        bgc(70, 32, 78); addBg(150, 90, 140, fog);
+        if (y - yN < 1) put(slopeChar((X, k) => g - this.rNear(X, k), NX, s.k), 230, 120, 130);
+        else if (hash(x, y, 9) > 0.94) put(".", 120, 65, 115);
+        return;
+      }
+      if (y >= yF) {
+        bgc(140, 62, 112); addBg(170, 100, 140, fog);
+        if (y - yF < 1) put(slopeChar((X, k) => g - this.rFar(X, k), MX, s.k), 255, 170, 140);
+        else if (hash(x, y, 10) > 0.95) put(".", 180, 95, 135);
+        return;
+      }
+      grad(DUSK, y / (H * 0.62)); bgc(gr, gg, gb);
+      const dx = x - s.sx, d = Math.hypot(dx, (y - s.sy) * ASP), R = s.sr * ASP;
+      addBg(255, 140, 80, Math.exp(-d / (R * 1.1)) * 0.45);
+      if (d < R) {
+        const yy = (y - (s.sy - s.sr)) / (2 * s.sr);
+        if (yy > 0.45 && mod(y, 3) === 0) return;
+        grad(SUNG, yy); put("=", gr, gg, gb); addBg(gr, gg, gb, 0.35);
+        return;
+      }
+      const cl = fbm(x * 0.02 + t * 0.1, y * 0.25, s.k + 5);
+      if (y < H * 0.42 && cl > 0.62) { put("-", 255, 150, 170); addBg(110, 40, 70, 0.3); return; }
+      if (y < H * 0.2 && hash(x, y, s.k) > 0.988) put(".", 255, 220, 230);
+    },
+  };
+
+  // ---------- 3. sakura: Mt. Fuji, lake reflection, cherry tree, falling petals, torii
+  const SAK_SKY = [0, 110, 160, 225, 0.5, 195, 185, 230, 0.8, 255, 205, 215, 1, 255, 225, 210];
+  const SAK_PINK = [0, 215, 85, 145, 0.5, 250, 155, 200, 1, 255, 225, 240];
+  const TORII = {
+    rows: ["___________", "\\=========/", "   |   |   ", "===+===+===", "   |   |   ", "   |   |   "],
+    mask: ["kkkkkkkkkkk", "rrrrrrrrrrr", "   r   r   ", "RRRrRRRrRRR", "   r   r   ", "   r   r   "],
+  };
+  const TORII_PAL = { k: [50, 30, 35], r: [225, 55, 45], R: [170, 35, 35], d: [225, 55, 45] };
+
+  const sakura = {
+    name: "sakura",
+    prep(t, k) {
+      const s = { t, k };
+      s.lake = Math.floor(H * 0.6);
+      s.fx = W * 0.6;
+      s.tx = W * 0.1;
+      const cx = W * 0.15, cy = H * 0.28;
+      s.blobs = [];
+      for (let i = 0; i < 14; i++) {
+        s.blobs.push({
+          x: cx + (hash(i, 1, k) - 0.5) * W * 0.24 + Math.sin(t * 0.8 + i) * 0.8,
+          y: cy + (hash(i, 2, k) - 0.5) * H * 0.3,
+          r: H * (0.08 + 0.06 * hash(i, 3, k)) * ASP,
+        });
+      }
+      const n = Math.floor((W * H) / 80);
+      const P = ["`", ",", "'", "*", "."];
+      for (let i = 0; i < n; i++) {
+        const sp = 0.6 + hash(i, 4, k);
+        const px = mod(hash(i, 1, k + 7) * W * 1.3 + t * 3 * sp + Math.sin(t * 1.3 + i) * 2, W + 6) - 3;
+        const py = mod(hash(i, 2, k + 7) * H + t * 2.2 * sp, H + 4) - 2;
+        const l = hash(i, 5, k);
+        ovPut(px, py, P[i % P.length], 255, 160 + 70 * l, 200 + 40 * l);
+      }
+      const tox = mod(W * 0.62 - t * 1.5, W + 30) - 15;
+      ovSprite(TORII, tox, this.hill(tox + 5, s) - 5, TORII_PAL);
+      birds(t, k, 5, H * 0.08, H * 0.22, [90, 70, 110]);
+      return s;
+    },
+    hill(x, s) {
+      const X = x + s.t * 1.5;
+      return H * 0.76 + Math.sin(X * 0.045 + s.k) * H * 0.04 + Math.sin(X * 0.12) * H * 0.015;
+    },
+    fuji(x, s) { return H * 0.16 + Math.pow(Math.abs(x - s.fx) / (W * 0.45), 1.35) * H * 0.6; },
+    fujiCell(x, y, s) {
+      const ry = this.fuji(x, s);
+      if (y < ry) return false;
+      const snowLine = H * 0.28 + (vnoise(x * 0.35, 2, s.k) - 0.5) * H * 0.08;
+      if (y < snowLine) {
+        bgc(232, 236, 248);
+        if (y - ry < 1) put(slopeChar((X) => this.fuji(X, s), x, 0), 255, 255, 255);
+        else if (hash(x, y, 4) > 0.88) put("'", 200, 210, 235);
+      } else {
+        const u = clamp((y - snowLine) / (H * 0.3), 0, 1);
+        bgc(mix(125, 150, u), mix(118, 135, u), mix(185, 190, u));
+        if (y - ry < 1) put(slopeChar((X) => this.fuji(X, s), x, 0), 175, 165, 215);
+        else if (hash(x, y, 5) > 0.92) put(".", 170, 160, 210);
+      }
+      return true;
+    },
+    cell(x, y, s) {
+      const t = s.t;
+      for (const b of s.blobs) {
+        const dx = x - b.x, dy = (y - b.y) * ASP, q = (dx * dx + dy * dy) / (b.r * b.r);
+        if (q < 1) {
+          const tex = fbm(x * 0.3, y * 0.5, s.k + 4);
+          if (q > 0.65 && tex < 0.5) continue;
+          grad(SAK_PINK, tex);
+          put(tex > 0.65 ? "@" : tex > 0.52 ? "%" : tex > 0.42 ? "*" : "&", gr, gg, gb);
+          bgc(gr * 0.55, gg * 0.4, gb * 0.5);
+          return;
+        }
+      }
+      if (y > H * 0.3) {
+        const tx = s.tx + (H - y) * 0.1, w = 1 + (y / H) * 2.2, dx = x - tx;
+        if (Math.abs(dx) < w) {
+          bgc(55, 32, 28);
+          put(Math.abs(dx) < w - 1 ? "#" : dx < 0 ? "(" : ")", 115, 72, 58);
+          return;
+        }
+      }
+      const hy = this.hill(x, s);
+      if (y >= hy) {
+        const u = clamp((y - hy) / (H * 0.25), 0, 1);
+        bgc(mix(105, 45, u), mix(165, 95, u), mix(90, 60, u));
+        const h = hash(Math.floor(x + t * 1.5), y, s.k + 2);
+        if (h > 0.985) put("*", 255, h > 0.993 ? 240 : 150, h > 0.993 ? 120 : 200);
+        else if (h > 0.8) put(h > 0.9 ? '"' : ",", 160, 215, 130);
+        return;
+      }
+      if (y >= s.lake) {
+        bgc(150, 180, 225);
+        const my = 2 * s.lake - y - 1;
+        const savedC = oc;
+        if (this.fujiCell(x + Math.round(Math.sin(y * 1.7 + t * 2) * 0.6), my, s)) {
+          obr = mix(150, obr, 0.55); obg = mix(180, obg, 0.55); obb = mix(225, obb, 0.55);
+          oc = savedC;
+        } else {
+          grad(SAK_SKY, my / s.lake); bgc(mix(150, gr, 0.6), mix(180, gg, 0.6), mix(225, gb, 0.6));
+        }
+        if (Math.sin(x * 0.3 + t * 2 + y * 1.7) > 0.85) put("-", 245, 248, 255);
+        else if (Math.sin(x * 0.11 - t * 1.4 + y * 2.3) > 0.93) put("~", 220, 230, 255);
+        return;
+      }
+      if (this.fujiCell(x, y, s)) return;
+      grad(SAK_SKY, y / s.lake); bgc(gr, gg, gb);
+      const sx = W * 0.82, sy = H * 0.12, d = Math.hypot(x - sx, (y - sy) * ASP);
+      addBg(255, 250, 230, Math.exp(-d / (H * 0.5)) * 0.45);
+      if (d < H * 0.07 * ASP) { put("@", 255, 252, 240); return; }
+      const cl = fbm(x * 0.03 + t * 0.05, y * 0.2, s.k + 8);
+      if (cl > 0.6) { addBg(255, 255, 255, 0.3); put("~", 255, 255, 255); }
+    },
+  };
+
+  // ---------- 4. neon rain: parallax skyline, lit windows, neon signs, cars, rain, wet street
+  const CITY_SKY = [0, 8, 4, 22, 0.6, 45, 18, 70, 1, 115, 40, 100];
+  const CITY_LAYERS = [
+    { id: 1, slot: 9, wmin: 5, wmax: 8, hmin: 0.35, hmax: 0.65, speed: 1, bg: [45, 22, 70], edge: [100, 70, 140], win: ".", lit: 0.6, bright: 0.5 },
+    { id: 2, slot: 12, wmin: 6, wmax: 10, hmin: 0.25, hmax: 0.5, speed: 2.5, bg: [26, 12, 42], edge: [130, 80, 170], win: ":", lit: 0.55, bright: 0.75, ant: true },
+    { id: 3, slot: 17, wmin: 8, wmax: 14, hmin: 0.18, hmax: 0.42, speed: 5, bg: [12, 6, 20], edge: [210, 90, 210], win: "#", lit: 0.5, bright: 1, ant: true },
+  ];
+  const WORDS = ["HOTEL", "BAR", "NEON", "24H", "RAMEN", "CAFE", "KIRO", "JAZZ", "OPEN"];
+  const NEON = [[255, 60, 170], [60, 230, 255], [255, 220, 60], [150, 90, 255], [90, 255, 140]];
+
+  function bld(slot, L, k, base) {
+    const w = Math.floor(L.wmin + hash(slot, 1, k + L.id) * (L.wmax - L.wmin));
+    const off = Math.floor(hash(slot, 2, k + L.id) * (L.slot - w));
+    const h = Math.floor(H * (L.hmin + hash(slot, 3, k + L.id) * (L.hmax - L.hmin)));
+    return { x0: slot * L.slot + off, w, top: base - h };
+  }
+
+  const city = {
+    name: "neon rain",
+    prep(t, k) {
+      const s = { t, k };
+      s.road = H - Math.max(4, Math.floor(H * 0.14));
+      s.lane = s.road + Math.floor((H - s.road) / 2);
+      s.mx = W * 0.75; s.my = H * 0.14;
+      const L = CITY_LAYERS[2];
+      const off = t * L.speed;
+      for (let sl = Math.floor(off / L.slot) - 1; sl <= Math.floor((off + W) / L.slot) + 1; sl++) {
+        if (hash(sl, 4, k) < 0.45) continue;
+        const b = bld(sl, L, k, s.road);
+        const word = WORDS[Math.floor(hash(sl, 5, k) * WORDS.length)];
+        const col = NEON[Math.floor(hash(sl, 6, k) * NEON.length)];
+        const fl = hash(Math.floor(t * 3), sl, 77) > 0.12 ? 1 : 0.25;
+        const sx = b.x0 + 1 - off;
+        for (let i = 0; i < word.length; i++) {
+          const yy = b.top + 2 + i;
+          if (yy >= s.road - 1) break;
+          ovPut(sx, yy, word[i], col[0] * fl, col[1] * fl, col[2] * fl);
+          glow(sx, yy, 4, col[0], col[1], col[2], 0.35 * fl);
+        }
+      }
+      const n = Math.max(2, Math.floor(W / 28));
+      for (let i = 0; i < n; i++) {
+        const dir = i % 2 ? 1 : -1;
+        const y = dir > 0 ? s.road + 1 : H - 2;
+        const x = mod(hash(i, 1, k) * (W + 16) + dir * t * (12 + hash(i, 2, k) * 8), W + 16) - 8;
+        const col = NEON[i % NEON.length];
+        ovText(x, y, "[##]", col[0] * 0.7, col[1] * 0.7, col[2] * 0.7);
+        const fx = dir > 0 ? x + 4 : x - 1, bx = dir > 0 ? x - 1 : x + 4;
+        ovPut(fx, y, "*", 255, 250, 210); glow(fx + dir * 2, y, 7, 255, 240, 180, 0.5);
+        ovPut(bx, y, "*", 255, 50, 60); glow(bx, y, 3, 255, 40, 60, 0.45);
+      }
+      return s;
+    },
+    city(x, y, s) {
+      const t = s.t, base = s.road;
+      grad(CITY_SKY, y / base); bgc(gr, gg, gb);
+      const dm = Math.hypot(x - s.mx, (y - s.my) * ASP);
+      addBg(255, 120, 200, Math.exp(-dm / (H * 0.35)) * 0.3);
+      for (let li = 2; li >= 0; li--) {
+        const L = CITY_LAYERS[li], X = x + t * L.speed, sl = Math.floor(X / L.slot), b = bld(sl, L, s.k, base);
+        if (X < b.x0 || X >= b.x0 + b.w) continue;
+        if (y >= b.top) {
+          bgc(L.bg[0], L.bg[1], L.bg[2]);
+          const lx = Math.floor(X - b.x0), ly = y - b.top;
+          if (ly === 0) { put("=", L.edge[0], L.edge[1], L.edge[2]); return; }
+          if (lx >= 1 && lx < b.w - 1 && lx % 2 === 1 && ly % 2 === 0 && ly >= 2) {
+            const h = hash(sl * 97 + lx, ly, s.k + li);
+            if (h > L.lit) {
+              const warm = hash(sl, lx + ly * 3, 5) > 0.35, f = L.bright;
+              if (warm) { put(L.win, 255 * f, 200 * f, 120 * f); addBg(255, 180, 90, 0.18 * f); }
+              else { put(L.win, 120 * f, 220 * f, 255 * f); addBg(90, 200, 255, 0.18 * f); }
+            } else put(".", 45, 32, 65);
+          }
+          return;
+        }
+        if (L.ant && hash(sl, 8, s.k) > 0.6 && Math.floor(X) === b.x0 + (b.w >> 1) && y >= b.top - 3) {
+          if (y === b.top - 3) {
+            const on = Math.sin(t * 4 + sl) > 0;
+            put("*", on ? 255 : 90, 40, 40);
+            if (on) addBg(255, 40, 40, 0.4);
+          } else put("|", 90, 80, 110);
+          return;
+        }
+      }
+      if (dm < H * 0.07 * ASP) { put("@", 255, 210, 235); return; }
+      if (hash(x, y, s.k) > 0.992) put(".", 200, 180, 220);
+    },
+    cell(x, y, s) {
+      const t = s.t;
+      if (y >= s.road) {
+        if (y === s.road) { bgc(30, 18, 44); put("_", 130, 95, 160); }
+        else {
+          const my = 2 * s.road - y - 1, jx = x + Math.round(Math.sin(y * 2.1 + t * 5) * 0.8);
+          this.city(jx, my, s);
+          ofr *= 0.4; ofg *= 0.4; ofb *= 0.45;
+          obr = obr * 0.45 + 12; obg = obg * 0.45 + 8; obb = obb * 0.45 + 22;
+          if (oc === 47) oc = 92; else if (oc === 92) oc = 47;
+          if (y === s.lane && mod(x + Math.floor(t * 14), 8) < 3) put("-", 220, 200, 120);
+        }
+      } else this.city(x, y, s);
+      const c = Math.floor(x + y * 0.5);
+      const p = y + t * 18 + hash(c, 0, s.k) * 40;
+      if (mod(p, 9) < 1.6 && hash(c, Math.floor(p / 9), s.k) > 0.86) put("/", 120, 140, 215);
+    },
+  };
+
+  // ---------- 5. aurora: glowing curtains, snowy peaks, pines, frozen lake mirror, snowfall
+  const AUR_SKY = [0, 2, 5, 16, 0.7, 8, 18, 38, 1, 16, 32, 56];
+  const AUR_COL = [0, 80, 255, 160, 0.4, 60, 220, 190, 0.8, 140, 90, 235, 1.3, 230, 80, 200];
+
+  const aurora = {
+    name: "aurora",
+    prep(t, k) {
+      const s = { t, k };
+      s.lake = Math.floor(H * 0.78);
+      const n = Math.floor((W * H) / 110);
+      for (let i = 0; i < n; i++) {
+        const sp = 0.5 + hash(i, 3, k);
+        const fx = mod(hash(i, 1, k) * W + Math.sin(t * 0.7 + i) * 2 + t * 0.8, W);
+        const fy = mod(hash(i, 2, k) * H + t * 3 * sp, H);
+        if (fy >= s.lake) continue;
+        const a = 0.5 + 0.5 * sp;
+        ovPut(fx, fy, sp > 1.1 ? "*" : ".", 230 * a, 240 * a, 255 * a);
+      }
+      shootingStar(t, k + 3, 7, [190, 255, 220]);
+      return s;
+    },
+    rFar(X, k) { return H * (0.3 + 0.1 * Math.sin(X * 0.05 + k) + 0.05 * Math.sin(X * 0.13 + k * 3) + vnoise(X * 0.2, 1, k) * 0.04); },
+    rNear(X, k) { return H * (0.16 + 0.05 * Math.sin(X * 0.07 + k * 2) + 0.03 * Math.sin(X * 0.19 + k)); },
+    pine(X, y, s) {
+      const sl = Math.floor(X / 5);
+      for (let k2 = sl - 1; k2 <= sl + 1; k2++) {
+        if (hash(k2, 1, s.k) < 0.35) continue;
+        const px = k2 * 5 + 2.5, top = s.lake - (3 + hash(k2, 2, s.k) * 5);
+        if (y < top) continue;
+        const w = (y - top) * 0.45 + 0.3, dx = X - px;
+        if (Math.abs(dx) <= w) return y - top < 1 ? "^" : Math.abs(dx) > w - 0.8 ? (dx < 0 ? "/" : "\\") : "#";
+      }
+      return null;
+    },
+    sky(x, y, s) {
+      const t = s.t, g = s.lake;
+      const NX = x + t * 1.5, MX = x + t * 0.5;
+      const p = this.pine(NX, y, s);
+      if (p) { bgc(8, 22, 22); put(p, 30, 75, 65); return; }
+      const yN = g - this.rNear(NX, s.k);
+      if (y >= yN) {
+        bgc(22, 32, 52);
+        if (y - yN < 1) put(slopeChar((X, k) => g - this.rNear(X, k), NX, s.k), 220, 235, 250);
+        else if (y - yN < 2 + vnoise(NX * 0.3, 5, s.k) * 3) { bgc(80, 100, 135); put(hash(x, y, 2) > 0.5 ? ":" : ".", 200, 220, 245); }
+        else if (hash(x, y, 3) > 0.93) put(".", 70, 90, 120);
+        return;
+      }
+      const yF = g - this.rFar(MX, s.k);
+      if (y >= yF) {
+        bgc(42, 58, 88);
+        if (y - yF < 1) put(slopeChar((X, k) => g - this.rFar(X, k), MX, s.k), 230, 240, 255);
+        else if (y - yF < 3 + vnoise(MX * 0.25, 6, s.k) * 4) { bgc(110, 130, 165); if (hash(x, y, 4) > 0.6) put(":", 215, 230, 250); }
+        else if (hash(x, y, 5) > 0.94) put(".", 100, 120, 150);
+        addBg(30, 80, 60, 0.15);
+        return;
+      }
+      grad(AUR_SKY, y / g); bgc(gr, gg, gb);
+      const X = x * 0.035 + t * 0.18;
+      const base = H * 0.44 + Math.sin(x * 0.045 + t * 0.35) * H * 0.07 + (vnoise(X * 1.5, t * 0.2, s.k) - 0.5) * H * 0.12;
+      const top = base - H * (0.22 + 0.12 * vnoise(X, 3, s.k));
+      if (y <= base) {
+        const h = (base - y) / (base - top);
+        const curtain = smooth(0.3, 0.75, fbm(X, t * 0.15, s.k));
+        const rays = 0.5 + 0.5 * Math.sin(x * 0.9 + vnoise(x * 0.2, t * 0.6, s.k) * 6);
+        const a = curtain * Math.exp(-h * 1.7) * (0.45 + 0.55 * rays) * smooth(0, 0.06, base - y + 0.5);
+        if (a > 0.02) {
+          grad(AUR_COL, h);
+          addBg(gr, gg, gb, a * 0.5);
+          if (a > 0.14) { put(a > 0.5 ? "|" : a > 0.3 ? ":" : ".", gr * (0.5 + a * 0.6), gg * (0.5 + a * 0.6), gb * (0.5 + a * 0.6)); return; }
+        }
+      }
+      const st = hash(x, y, s.k);
+      if (st > 0.985) { const tw = 0.6 + 0.4 * Math.sin(t * 3 + st * 700); put(st > 0.996 ? "*" : ".", 220 * tw, 230 * tw, 255 * tw); }
+    },
+    cell(x, y, s) {
+      if (y < s.lake) { this.sky(x, y, s); return; }
+      const my = 2 * s.lake - y - 1;
+      this.sky(x + Math.round(Math.sin(y * 1.3 + s.t * 2) * 0.7), my, s);
+      ofr *= 0.5; ofg *= 0.5; ofb *= 0.55;
+      obr = obr * 0.55 + 10; obg = obg * 0.55 + 18; obb = obb * 0.55 + 30;
+      if (oc === 47) oc = 92; else if (oc === 92) oc = 47;
+      if (hash(x, y, 31) > 0.985) put("-", 180, 210, 235);
+    },
+  };
+
+  // ---------- 6. deep sea: light rays, kelp, coral, fish, jellyfish, bubbles
+  const SEA_DEEP = [0, 25, 105, 135, 0.45, 6, 45, 78, 1, 2, 10, 24];
+  const FISH_COLS = [[255, 150, 60], [255, 220, 80], [100, 185, 255], [255, 120, 170], [120, 255, 200]];
+  const JELLY = [
+    [" .--. ", "(    )", " )()( ", " ( )( ", "  ) ( "],
+    [" .--. ", "(    )", " ()() ", " )( ) ", "  ( ) "],
+  ];
+
+  const deep = {
+    name: "deep sea",
+    prep(t, k) {
+      const s = { t, k };
+      const nf = Math.max(4, Math.floor((W * H) / 700));
+      for (let i = 0; i < nf; i++) {
+        const dir = hash(i, 1, k) > 0.5 ? 1 : -1, big = hash(i, 2, k) > 0.6;
+        const spr = big ? (dir > 0 ? "><(((('>" : "<'))))><") : dir > 0 ? "><>" : "<><";
+        const sp = 3 + hash(i, 3, k) * 5;
+        const fx = mod(hash(i, 4, k) * (W + 20) + dir * t * sp, W + 20) - 10;
+        const fy = H * 0.12 + hash(i, 5, k) * H * 0.62 + Math.sin(t * 0.5 + i) * 1.5;
+        const c = FISH_COLS[i % FISH_COLS.length];
+        ovText(fx, fy, spr, c[0], c[1], c[2]);
+      }
+      const nj = Math.max(2, Math.floor(W / 45));
+      for (let i = 0; i < nj; i++) {
+        const jy = mod(hash(i, 6, k) * (H + 10) - t * 1.5, H + 10) - 6;
+        const jx = hash(i, 7, k) * (W - 8) + Math.sin(t * 0.4 + i) * 3;
+        const fr = JELLY[mod(Math.floor(t * 3) + i, 2)];
+        for (let r = 0; r < fr.length; r++) ovText(jx, jy + r, fr[r], 255, r < 2 ? 160 : 120, 220);
+        glow(jx + 3, jy + 1, 7, 255, 110, 200, 0.5);
+      }
+      const nb = Math.floor((W * H) / 160);
+      for (let i = 0; i < nb; i++) {
+        const sp = 0.5 + hash(i, 8, k);
+        const by = mod(hash(i, 9, k) * H - t * 6 * sp, H);
+        const bx = hash(i, 10, k) * W + Math.sin(t * 2 + i) * 1;
+        ovPut(bx, by, sp > 1.3 ? "O" : sp > 0.9 ? "o" : ".", 180, 230, 255);
+      }
+      return s;
+    },
+    floor(x, s) { return H - 3 - Math.floor((Math.sin(x * 0.07 + s.k) * 0.5 + 0.5) * 2 + vnoise(x * 0.2, 1, s.k) * 2); },
+    cell(x, y, s) {
+      const t = s.t;
+      grad(SEA_DEEP, y / H); bgc(gr, gg, gb);
+      const r = Math.max(0, Math.sin((x + y * 0.7) * 0.07 + Math.sin(t * 0.25) * 2 + vnoise(x * 0.05, t * 0.1, s.k) * 2));
+      addBg(70, 130, 140, Math.pow(r, 6) * (1 - y / H) * 0.6);
+      if (y < 2) { const w = Math.sin(x * 0.4 + t * 3 + y) * 0.5 + 0.5; put(w > 0.6 ? "~" : "-", 150 + 80 * w, 220, 240); return; }
+      const fy = this.floor(x, s);
+      if (y >= fy) {
+        const u = (y - fy) / 4;
+        bgc(mix(85, 45, u), mix(72, 38, u), mix(48, 28, u));
+        const h = hash(x, y, s.k);
+        if (h > 0.97) put(h > 0.985 ? "*" : "@", 255, 140, 120);
+        else if (y === fy) put(h > 0.5 ? "_" : ".", 200, 180, 125);
+        else if (h > 0.6) put(h > 0.8 ? "," : ".", 160, 140, 95);
+        return;
+      }
+      const cs = Math.floor(x / 11);
+      if (hash(cs, 4, s.k) > 0.5) {
+        const cx = cs * 11 + 5, chh = 2 + hash(cs, 5, s.k) * 4, up = fy - y;
+        if (up <= chh && Math.abs(x - cx) <= 1 + up * 0.6 && hash(x, y, s.k + 5) > 0.3) {
+          const C = [[255, 110, 90], [255, 170, 80], [230, 90, 190]][Math.floor(hash(cs, 6, s.k) * 3)];
+          put("Y%&*"[Math.floor(hash(x, y, 8) * 4)], C[0], C[1], C[2]);
+          addBg(C[0], C[1], C[2], 0.12);
+          return;
+        }
+      }
+      const ks = Math.floor(x / 8);
+      for (let k2 = ks - 1; k2 <= ks + 1; k2++) {
+        if (hash(k2, 6, s.k) < 0.45) continue;
+        const kx = k2 * 8 + 2 + hash(k2, 7, s.k) * 4, kh = H * (0.3 + hash(k2, 8, s.k) * 0.35), top = H - 3 - kh;
+        if (y < top) continue;
+        const sway = Math.sin(t * 1.3 + y * 0.22 + k2) * (H - 3 - y) * 0.09;
+        if (Math.abs(x - kx - sway) < 0.7) {
+          const hh = (H - y) / kh;
+          put((y + k2) % 2 ? "(" : ")", 40 + 60 * hh, 150 + 70 * hh, 70);
+          addBg(10, 40, 15, 0.5);
+          return;
+        }
+      }
+      if (hash(x, y, s.k + 9) > 0.995) put(".", 120, 190, 200);
+    },
+  };
+
+  // ---------- 7. cosmos: nebula, parallax stars, ringed planet, orbiting moon, comet, UFO
+  const PLANET = [0, 150, 80, 50, 0.3, 215, 150, 95, 0.55, 240, 215, 170, 0.8, 190, 120, 80, 1, 245, 230, 200];
+  const UFO = { rows: ["  _/^\\_  ", " (o_o_o) "], mask: ["  gcccg  ", " gygygyg "] };
+  const UFO_PAL = { g: [170, 180, 200], c: [140, 255, 220], y: [255, 230, 90], d: [170, 180, 200] };
+
+  const cosmos = {
+    name: "cosmos",
+    prep(t, k) {
+      const s = { t, k };
+      s.cx = W * 0.6; s.cy = H * 0.52;
+      s.R = Math.min(H * 0.3 * ASP, W * 0.22);
+      s.th = -0.22; s.ct = Math.cos(s.th); s.st = Math.sin(s.th);
+      const a = t * 0.45 + k;
+      s.mx = s.cx + Math.cos(a) * s.R * 2.6; s.my = s.cy + (Math.sin(a) * s.R * 0.5) / ASP;
+      s.mFront = Math.sin(a) > 0; s.mr = s.R * 0.13;
+      shootingStar(t, k + 9, 5, [150, 230, 255]);
+      if (hash(Math.floor(t / 20), 3, k) > 0.4) {
+        const ux = mod(t * 6, W + 20) - 10, uy = H * 0.14 + Math.sin(t * 2) * 1.2;
+        ovSprite(UFO, ux, uy, UFO_PAL);
+        glow(ux + 4, uy + 2, 6, 140, 255, 220, 0.4);
+      }
+      return s;
+    },
+    sphere(x, y, cx, cy, R, L) {
+      const nx = (x - cx) / R, ny = ((y - cy) * ASP) / R, r2 = nx * nx + ny * ny;
+      if (r2 >= 1) return -1;
+      const nz = Math.sqrt(1 - r2);
+      return clamp(nx * L[0] + ny * L[1] + nz * L[2], 0, 1);
+    },
+    cell(x, y, s) {
+      const t = s.t, L = [-0.55, -0.35, 0.76];
+      const n1 = fbm(x * 0.025 + t * 0.03, y * 0.05, s.k + 11), n2 = fbm(x * 0.02 - t * 0.02 + 5, y * 0.045 + 3, s.k + 12);
+      const a1 = smooth(0.42, 0.85, n1), a2 = smooth(0.45, 0.9, n2);
+      bgc(6 + 120 * a1 + 30 * a2, 4 + 25 * a1 + 50 * a2, 14 + 100 * a1 + 150 * a2);
+      const dx = x - s.cx, dy = (y - s.cy) * ASP;
+      const u = dx * s.ct + dy * s.st, v = -dx * s.st + dy * s.ct;
+      const rr = Math.hypot(u, v / 0.22) / s.R;
+      const inRing = rr > 1.35 && rr < 2.25 && !(rr > 1.75 && rr < 1.82);
+      const ring = () => {
+        const band = 0.55 + 0.45 * Math.sin(rr * 25);
+        put(rr < 1.6 ? ":" : rr < 2 ? "=" : "-", 230 * band, 205 * band, 165 * band);
+        addBg(120, 100, 70, 0.25 * band);
+      };
+      const moon = () => {
+        const m = this.sphere(x, y, s.mx, s.my, s.mr, L);
+        if (m < 0) return false;
+        const sh = 0.1 + 0.9 * m;
+        put(GLYPHS[Math.min(9, 1 + Math.floor(sh * 9))], 205 * sh, 205 * sh, 220 * sh);
+        bgc(30 * sh, 30 * sh, 36 * sh);
+        return true;
+      };
+      if (s.mFront && moon()) return;
+      if (inRing && v > 0) { ring(); return; }
+      const nx = dx / s.R, ny = dy / s.R, r2 = nx * nx + ny * ny;
+      if (r2 < 1) {
+        const nz = Math.sqrt(1 - r2);
+        const lit = clamp(nx * L[0] + ny * L[1] + nz * L[2], 0, 1);
+        const lon = Math.atan2(nx, nz) + t * 0.25;
+        const tex = fbm(lon * 2.2 + 10, ny * 5, s.k + 20);
+        grad(PLANET, Math.sin(ny * 11 + tex * 3) * 0.5 + 0.5);
+        const sh = 0.07 + 0.93 * Math.pow(lit, 0.8);
+        put(GLYPHS[Math.min(9, 1 + Math.floor(sh * 9))], gr * sh, gg * sh, gb * sh);
+        bgc(gr * sh * 0.3, gg * sh * 0.3, gb * sh * 0.3);
+        if (r2 > 0.8) addBg(60, 120, 255, (r2 - 0.8) * 1.5 * (0.3 + lit));
+        return;
+      }
+      if (r2 < 1.35) addBg(50, 90, 200, ((1.35 - r2) / 0.35) * 0.35);
+      if (inRing) { ring(); return; }
+      if (!s.mFront && moon()) return;
+      for (let l = 0; l < 3; l++) {
+        const sp = [0.4, 1.2, 3][l], X = Math.floor(x + t * sp);
+        const h = hash(X, y, s.k * 7 + l);
+        if (h > [0.985, 0.992, 0.996][l]) {
+          const c = hash(X, y, 99), tw = 0.6 + 0.4 * Math.sin(t * 2 + h * 500);
+          const col = c > 0.8 ? [255, 220, 160] : c > 0.5 ? [170, 200, 255] : [240, 240, 255];
+          put(l === 2 ? "*" : l === 1 ? "+" : ".", col[0] * tw, col[1] * tw, col[2] * tw);
+          return;
+        }
+      }
+    },
+  };
+
+  // ---------- 8-12. dreams: the original abstract patterns, now in colour
+  function dream(name, hue, fn) {
+    return {
+      name,
+      prep(t, k) {
+        const consts = rng(k * 40503 + 7), snap = [];
+        for (let i = 0; i < 16; i++) snap.push(consts());
+        const s = { t, k, snap, si: 0 };
+        s.r = () => s.snap[s.si++ % 16];
+        return s;
+      },
+      row(y, s) { s.si = 0; },
+      cell(x, y, s) {
+        const v = fn(x, y, s.t, s.r);
+        const n = clamp((v + 2) / 4, 0, 0.999);
+        hsl(hue + n * 90 + s.t * 4, 0.75, 0.2 + n * 0.5);
+        put(GLYPHS[Math.floor(n * GLYPHS.length)], gr, gg, gb);
+        bgc(gr * 0.12, gg * 0.12, gb * 0.12);
+      },
+    };
+  }
+
+  const SCENES = [
+    ocean, forest, sakura, city, aurora, deep, cosmos,
+    dream("dream: ripples", 180, (x, y, t, r) => {
+      const cx = W * (0.3 + 0.4 * r()), cy = H * (0.3 + 0.4 * r()), f1 = 0.3 + r() * 0.5, f2 = 0.2 + r() * 0.5;
+      return Math.sin(Math.hypot(x - cx, (y - cy) * 2) * f1 - t * 2) + Math.sin(x * f2 * 0.2 + y * 0.1);
+    }),
+    dream("dream: plasma", 280, (x, y, t, r) => {
+      const a = r() * 6;
+      return Math.sin(x * 0.12 + a + t) + Math.sin(y * 0.22 - t * 0.7) + Math.sin((x + y) * 0.08 + a);
+    }),
+    dream("dream: spiral", 20, (x, y, t, r) => {
+      const cx = W / 2, cy = H / 2, ang = Math.atan2((y - cy) * 2, x - cx), rad = Math.hypot(x - cx, (y - cy) * 2);
+      const arms = 2 + Math.floor(r() * 4);
+      return Math.sin(ang * arms + rad * (0.2 + r() * 0.2) + t);
+    }),
+    dream("dream: warp", 120, (x, y, t, r) => {
+      const o = r() * 10 + t * 0.5, wx = x + 6 * Math.sin(y * 0.15 + o), wy = y + 4 * Math.sin(x * 0.1 + o);
+      return Math.sin(wx * 0.18) + Math.cos(wy * 0.25);
+    }),
+    dream("dream: waves", 220, (x, y, t, r) => {
+      const s = 0.1 + r() * 0.3;
+      return Math.sin(x * s + t) * Math.cos(y * s * 1.6);
+    }),
+  ];
+
+  // ================================================================ render
+
+  function renderScene(k, t, buf) {
+    const sc = SCENES[k % SCENES.length];
+    OV_CH.fill(0); GL.fill(0);
+    const st = sc.prep(t, k);
+    for (let y = 0; y < H; y++) {
+      if (sc.row) sc.row(y, st);
+      for (let x = 0; x < W; x++) {
+        oc = 32; ofr = ofg = ofb = 0; obr = obg = obb = 0;
+        sc.cell(x, y, st);
+        const i = y * W + x, j = i * 3;
+        if (OV_CH[i]) { oc = OV_CH[i]; ofr = OV_F[j]; ofg = OV_F[j + 1]; ofb = OV_F[j + 2]; }
+        buf.ch[i] = oc;
+        if (oc === 32) { buf.f[j] = buf.f[j + 1] = buf.f[j + 2] = 0; }
+        else { buf.f[j] = ofr; buf.f[j + 1] = ofg; buf.f[j + 2] = ofb; }
+        buf.b[j] = obr + GL[j]; buf.b[j + 1] = obg + GL[j + 1]; buf.b[j + 2] = obb + GL[j + 2];
+      }
+    }
+  }
+
+  // Each scene lasts SCENE_LEN steps; the last FADE steps melt into the next.
+  const PX_PER_STEP = 120;
+  const SCENE_LEN = 14;
+  const FADE = 4;
+  function frame(t) {
+    const k = Math.floor(t / SCENE_LEN);
+    const local = t - k * SCENE_LEN;
+    renderScene(k, t, A);
+    const m = (local - (SCENE_LEN - FADE)) / FADE;
+    if (m <= 0) return { buf: A, k };
+    renderScene(k + 1, t, B);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x, j = i * 3;
+        const src = hash(x, y, 77) * 0.5 + (y / H) * 0.5 < m ? B : A;
+        OUT.ch[i] = src.ch[i];
+        OUT.f[j] = src.f[j]; OUT.f[j + 1] = src.f[j + 1]; OUT.f[j + 2] = src.f[j + 2];
+        OUT.b[j] = src.b[j]; OUT.b[j + 1] = src.b[j + 1]; OUT.b[j + 2] = src.b[j + 2];
+      }
+    }
+    return { buf: OUT, k: m > 0.5 ? k + 1 : k };
+  }
+  function bufText(buf) {
+    const rows = [];
+    for (let y = 0; y < H; y++) rows.push(String.fromCharCode.apply(null, buf.ch.subarray(y * W, y * W + W)));
+    return rows.join("\n");
+  }
+
+  /*__DOM__*/
+  const FONT = '"Menlo", "Consolas", "DejaVu Sans Mono", monospace';
+  const palettes = [
+    null, // full colour
+    ["#8affc1", "#0b0b10"],
+    ["#ff7eb6", "#140a12"],
+    ["#7ed0ff", "#070d14"],
+    ["#ffd166", "#140f05"],
+    ["#c792ea", "#0e0a14"],
+  ];
+  let pIndex = 0;
+  const hex = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+
+  const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  const glyphCv = document.createElement("canvas"), gctx = glyphCv.getContext("2d");
+  const fgCv = document.createElement("canvas"), fctx = fgCv.getContext("2d");
+  const bgCv = document.createElement("canvas"), bctx = bgCv.getContext("2d");
+  const atlas = document.createElement("canvas"), actx = atlas.getContext("2d");
+  const ATL = 16;
+  const slotOf = new Int16Array(65536);
+  let nSlots = 0, cwp = 8, chp = 14, fgImg, bgImg;
+
+  function setup() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const fs = innerWidth < 600 ? 11 : 14;
+    ctx.font = fs + "px " + FONT;
+    const cw = ctx.measureText("M").width;
+    cwp = Math.max(1, Math.round(cw * dpr));
+    chp = Math.max(1, Math.round(fs * 1.12 * dpr));
+    alloc(Math.ceil((innerWidth * dpr) / cwp), Math.ceil((innerHeight * dpr) / chp));
+    cv.width = glyphCv.width = W * cwp;
+    cv.height = glyphCv.height = H * chp;
+    cv.style.width = (W * cwp) / dpr + "px";
+    cv.style.height = (H * chp) / dpr + "px";
+    fgCv.width = bgCv.width = W; fgCv.height = bgCv.height = H;
+    fgImg = fctx.createImageData(W, H); bgImg = bctx.createImageData(W, H);
+    atlas.width = ATL * cwp; atlas.height = ATL * chp;
+    actx.clearRect(0, 0, atlas.width, atlas.height);
+    actx.font = fs * dpr + "px " + FONT;
+    actx.textAlign = "center"; actx.textBaseline = "middle"; actx.fillStyle = "#fff";
+    slotOf.fill(-1); nSlots = 0;
+  }
+  function slot(c) {
+    let s = slotOf[c];
+    if (s >= 0) return s;
+    if (nSlots >= ATL * ATL) return slotOf[63] >= 0 ? slotOf[63] : 0;
+    s = nSlots++; slotOf[c] = s;
+    actx.fillText(String.fromCharCode(c), (s % ATL) * cwp + cwp / 2, Math.floor(s / ATL) * chp + chp / 2);
+    return s;
+  }
+
+  function paint(buf) {
+    const fd = fgImg.data, bd = bgImg.data, p = palettes[pIndex];
+    const tf = p && hex(p[0]), tb = p && hex(p[1]);
+    for (let i = 0, j = 0, q = 0; i < N; i++, j += 3, q += 4) {
+      let fr = buf.f[j], fg = buf.f[j + 1], fb = buf.f[j + 2];
+      let br = buf.b[j], bg = buf.b[j + 1], bb = buf.b[j + 2];
+      if (p) {
+        const lf = (0.3 * fr + 0.59 * fg + 0.11 * fb) / 255 * 1.25;
+        fr = tf[0] * lf; fg = tf[1] * lf; fb = tf[2] * lf;
+        const lb = (0.3 * br + 0.59 * bg + 0.11 * bb) / 255;
+        br = tb[0] + tf[0] * lb * 0.45; bg = tb[1] + tf[1] * lb * 0.45; bb = tb[2] + tf[2] * lb * 0.45;
+      }
+      fd[q] = fr; fd[q + 1] = fg; fd[q + 2] = fb; fd[q + 3] = 255;
+      bd[q] = br; bd[q + 1] = bg; bd[q + 2] = bb; bd[q + 3] = 255;
+    }
+    fctx.putImageData(fgImg, 0, 0);
+    bctx.putImageData(bgImg, 0, 0);
+
+    // White glyph mask, then tint it with the per-cell colour image.
+    gctx.globalCompositeOperation = "source-over";
+    gctx.clearRect(0, 0, glyphCv.width, glyphCv.height);
+    for (let y = 0, i = 0; y < H; y++) {
+      for (let x = 0; x < W; x++, i++) {
+        const c = buf.ch[i];
+        if (c === 32) continue;
+        const s = slot(c);
+        gctx.drawImage(atlas, (s % ATL) * cwp, Math.floor(s / ATL) * chp, cwp, chp, x * cwp, y * chp, cwp, chp);
+      }
+    }
+    gctx.globalCompositeOperation = "source-in";
+    gctx.imageSmoothingEnabled = false;
+    gctx.drawImage(fgCv, 0, 0, W, H, 0, 0, glyphCv.width, glyphCv.height);
+
+    // Soft painted background, a bloom of the glyph colours, then the glyphs.
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(bgCv, 0, 0, W, H, 0, 0, cv.width, cv.height);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.3;
+    ctx.drawImage(fgCv, 0, 0, W, H, 0, 0, cv.width, cv.height);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(glyphCv, 0, 0);
+  }
+
+  const sceneLabel = document.getElementById("scene");
+  const spacer = document.getElementById("spacer");
+  let shown = null;
+
+  function draw() {
+    const t = Math.max(0, scrollY) / PX_PER_STEP;
+    const f = frame(t);
+    paint(f.buf);
+    shown = f.buf;
+    sceneLabel.textContent = SCENES[f.k % SCENES.length].name + " · #" + f.k;
+  }
+
+  // Infinite scroll: grow the page whenever the bottom gets close.
+  function grow() {
+    const need = scrollY + innerHeight * 4;
+    if (spacer.offsetHeight < need) spacer.style.height = need + innerHeight * 4 + "px";
+  }
+
+  let pending = false;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      grow();
+      draw();
+    });
+  }
+  addEventListener("scroll", schedule, { passive: true });
+  addEventListener("resize", () => { setup(); schedule(); });
+
+  setup();
+  grow();
+  draw();
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { setup(); draw(); });
+
+  document.getElementById("palette").addEventListener("click", () => {
+    pIndex = (pIndex + 1) % palettes.length;
+    const p = palettes[pIndex] || ["#8affc1", "#0b0b10"];
+    document.documentElement.style.setProperty("--fg", p[0]);
+    document.documentElement.style.setProperty("--bg", p[1]);
+    draw();
+  });
+
+  document.getElementById("save").addEventListener("click", () => {
+    const blob = new Blob([bufText(shown)], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "ascii-art.txt";
+    a.click();
+  });
+})();
+</script>
+</body>
+</html>

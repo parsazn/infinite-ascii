@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>The Last Oath · ASCII</title>
+<style>
+  :root { --bg: #0b0b0b; --fg: #e8e8e8; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    background: #05050a;
+    color: var(--fg);
+    font-family: "Menlo", "Consolas", monospace;
+  }
+  body { overflow-x: hidden; }
+  header {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    padding: 10px 16px;
+    background: rgba(8,8,14,0.55);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    font-size: 13px;
+    z-index: 10;
+  }
+  header b { color: #fff; }
+  header .hint { color: var(--fg); opacity: 0.6; }
+  #scene { color: #cfd; opacity: 0.75; margin-left: auto; letter-spacing: 2px; font-size: 11px; text-transform: uppercase; }
+  button {
+    background: rgba(255,255,255,0.06);
+    color: var(--fg);
+    border: 1px solid rgba(255,255,255,0.12);
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+  }
+  button:hover { background: rgba(255,255,255,0.12); }
+  /* One full-screen canvas; the page under it only exists to scroll. */
+  #cv {
+    position: fixed;
+    top: 0; left: 0;
+    pointer-events: none;
+  }
+  #spacer { width: 1px; }
+  body.paper, body.paper html { background: #ecebe6; }
+  body.paper header { background: rgba(236,235,230,0.6); border-bottom-color: rgba(0,0,0,0.08); }
+  body.paper header b, body.paper #scene { color: #111; }
+  header a { color: var(--fg); opacity: 0.7; text-decoration: none; font-size: 12px; }
+  header a:hover { opacity: 1; }
+  @media (max-width: 600px) { header .hint { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <b>∞ ASCII · 侍</b>
+  <span class="hint">a tragedy in ink — scroll to read, scroll up to rewind</span>
+  <a href="index.html">← colour story</a>
+  <button id="palette">ink</button>
+  <button id="save">save view</button>
+  <span id="scene"></span>
+</header>
+<canvas id="cv"></canvas>
+<div id="spacer"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  // ---------------------------------------------------------------- math
+  function rng(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+  function hash(a, b, c) {
+    let h = (a * 374761393 + b * 668265263 + c * 2147483647) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const mod = (a, n) => ((a % n) + n) % n;
+  const smooth = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+  function vnoise(x, y, s) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = hash(xi, yi, s), b = hash(xi + 1, yi, s);
+    const c = hash(xi, yi + 1, s), d = hash(xi + 1, yi + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  function fbm(x, y, s) {
+    return vnoise(x, y, s) * 0.5 + vnoise(x * 2.03, y * 2.03, s + 1) * 0.3 + vnoise(x * 4.01, y * 4.01, s + 2) * 0.2;
+  }
+
+  // Colour scratch: grad()/hsl() write here.
+  let gr = 0, gg = 0, gb = 0;
+  function grad(s, v) {
+    if (v <= s[0]) { gr = s[1]; gg = s[2]; gb = s[3]; return; }
+    for (let i = 4; i < s.length; i += 4) {
+      if (v <= s[i]) {
+        const u = (v - s[i - 4]) / (s[i] - s[i - 4]);
+        gr = mix(s[i - 3], s[i + 1], u); gg = mix(s[i - 2], s[i + 2], u); gb = mix(s[i - 1], s[i + 3], u);
+        return;
+      }
+    }
+    const n = s.length; gr = s[n - 3]; gg = s[n - 2]; gb = s[n - 1];
+  }
+  function hsl(h, s, l) {
+    h = mod(h, 360) / 60;
+    const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs((h % 2) - 1)), m = l - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (h < 1) { r = c; g = x; } else if (h < 2) { r = x; g = c; } else if (h < 3) { g = c; b = x; }
+    else if (h < 4) { g = x; b = c; } else if (h < 5) { r = x; b = c; } else { r = c; b = x; }
+    gr = (r + m) * 255; gg = (g + m) * 255; gb = (b + m) * 255;
+  }
+
+  // ---------------------------------------------------------------- grid + cell output
+  const ASP = 2;          // one row is about two columns tall
+  let W = 110, H = 44, N = W * H;
+  let OV_CH, OV_F, GL;    // overlay chars, overlay colours, glow light
+  let OV_DARK;            // 0..1 darkening behind story captions
+  let A, B, OUT;          // scene buffers
+  function makeBuf() { return { ch: new Uint16Array(N), f: new Uint8ClampedArray(N * 3), b: new Float32Array(N * 3) }; }
+  function alloc(w, h) {
+    W = w; H = h; N = W * H;
+    OV_CH = new Uint16Array(N); OV_F = new Uint8ClampedArray(N * 3); GL = new Float32Array(N * 3);
+    OV_DARK = new Float32Array(N);
+    A = makeBuf(); B = makeBuf(); OUT = makeBuf();
+  }
+
+  // The cell being painted.
+  let oc = 32, ofr = 0, ofg = 0, ofb = 0, obr = 0, obg = 0, obb = 0;
+  function put(c, r, g, b) { oc = c.charCodeAt(0); ofr = r; ofg = g; ofb = b; }
+  function bgc(r, g, b) { obr = r; obg = g; obb = b; }
+  function addBg(r, g, b, a) { obr += r * a; obg += g * a; obb += b * a; }
+
+  // Overlay: particles and sprites stamped once per frame.
+  function ovPut(x, y, c, r, g, b) {
+    x = Math.round(x); y = Math.round(y);
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = y * W + x;
+    OV_CH[i] = c.charCodeAt(0);
+    OV_F[i * 3] = r; OV_F[i * 3 + 1] = g; OV_F[i * 3 + 2] = b;
+  }
+  function ovText(x, y, str, r, g, b) { for (let i = 0; i < str.length; i++) if (str[i] !== " ") ovPut(x + i, y, str[i], r, g, b); }
+  function glow(x, y, rad, r, g, b, a) {
+    rad = Math.ceil(rad);
+    const ry = Math.ceil(rad / ASP), xi = Math.round(x), yi = Math.round(y);
+    for (let dy = -ry; dy <= ry; dy++) {
+      const yy = yi + dy; if (yy < 0 || yy >= H) continue;
+      for (let dx = -rad; dx <= rad; dx++) {
+        const xx = xi + dx; if (xx < 0 || xx >= W) continue;
+        const d = Math.hypot(dx, dy * ASP) / rad; if (d >= 1) continue;
+        const f = (1 - d) * (1 - d) * a, j = (yy * W + xx) * 3;
+        GL[j] += r * f; GL[j + 1] += g * f; GL[j + 2] += b * f;
+      }
+    }
+  }
+  // Sprite = rows of chars + same-shaped mask of palette keys.
+  function ovSprite(sp, x0, y0, pal, dim = 1) {
+    x0 = Math.round(x0); y0 = Math.round(y0);
+    for (let r = 0; r < sp.rows.length; r++) {
+      const row = sp.rows[r], m = sp.mask[r] || "";
+      for (let c = 0; c < row.length; c++) {
+        if (row[c] === " ") continue;
+        const col = pal[m[c]] || pal.d;
+        ovPut(x0 + c, y0 + r, row[c], col[0] * dim, col[1] * dim, col[2] * dim);
+      }
+    }
+  }
+  function slopeChar(f, X, k) {
+    const d = f(X + 1, k) - f(X - 1, k);
+    return d > 0.7 ? "\\" : d < -0.7 ? "/" : "_";
+  }
+
+  const GLYPHS = " .:-=+*#%@";
+
+  // ================================================================ SCENES (black & white)
+  function ink(c, v) { put(c, v, v, v); }
+  function bgv(v) { bgc(v, v, v); }
+  function addBgv(v, a) { addBg(v, v, v, a); }
+  function ovInk(x, y, c, v) { ovPut(x, y, c, v, v, v); }
+  function ovInkText(x, y, str, v) { for (let i = 0; i < str.length; i++) if (str[i] !== " ") ovInk(x + i, y, str[i], v); }
+  const MIRROR = { "/": "\\", "\\": "/", "(": ")", ")": "(", "<": ">", ">": "<", "[": "]", "]": "[" };
+  function mirror(rows) {
+    const w = Math.max(...rows.map((r) => r.length));
+    return rows.map((r) => r.padEnd(w).split("").reverse().map((c) => MIRROR[c] || c).join(""));
+  }
+  const defShade = (ch) => (ch === "#" ? 120 : ch === "@" ? 150 : ch === "=" ? 195 : 235);
+  function ovArt(rows, x0, y0, shade = defShade) {
+    x0 = Math.round(x0); y0 = Math.round(y0);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      for (let c = 0; c < row.length; c++) if (row[c] !== " ") ovInk(x0 + c, y0 + r, row[c], shade(row[c], r, c));
+    }
+  }
+  function snow(t, k, density, limit) {
+    const n = Math.floor((W * H) / density);
+    for (let i = 0; i < n; i++) {
+      const sp = 0.5 + hash(i, 3, k);
+      const fx = mod(hash(i, 1, k) * W + Math.sin(t * 0.7 + i) * 2 + t * 0.6, W);
+      const fy = mod(hash(i, 2, k) * H + t * 2.5 * sp, H);
+      if (fy < limit) ovInk(fx, fy, sp > 1.1 ? "*" : ".", 150 + 100 * (sp - 0.5));
+    }
+  }
+  function rainAt(x, y, t, k, every, prob, speed) {
+    const p = y + t * speed + hash(x, 0, k) * 40;
+    return mod(p, every) < 2 && hash(x, Math.floor(p / every), k) > prob;
+  }
+
+  // Large brush kanji, rasterised once from the system font into cells.
+  const kanjiCache = new Map();
+  function kanjiMask(ch, cols, rows) {
+    if (typeof document === "undefined" || cols < 4 || rows < 2) return null;
+    const key = ch + ":" + cols + "x" + rows;
+    if (kanjiCache.has(key)) return kanjiCache.get(key);
+    const pw = 4, ph = 4 * ASP;
+    const c = document.createElement("canvas");
+    c.width = cols * pw; c.height = rows * ph;
+    const x = c.getContext("2d");
+    x.fillStyle = "#fff"; x.textAlign = "center"; x.textBaseline = "middle";
+    x.font = "bold " + Math.floor(c.height * 0.92) + 'px "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif';
+    x.fillText(ch, c.width / 2, c.height / 2 + c.height * 0.03);
+    const d = x.getImageData(0, 0, c.width, c.height).data;
+    const m = new Float32Array(cols * rows);
+    for (let r = 0; r < rows; r++) {
+      for (let q = 0; q < cols; q++) {
+        let s = 0;
+        for (let yy = 0; yy < ph; yy++) for (let xx = 0; xx < pw; xx++) s += d[((r * ph + yy) * c.width + q * pw + xx) * 4 + 3];
+        m[r * cols + q] = s / (pw * ph * 255);
+      }
+    }
+    kanjiCache.set(key, m);
+    return m;
+  }
+  function drawKanji(ch, x0, y0, rows, v, reveal = 1) {
+    rows = Math.max(2, Math.floor(rows));
+    const cols = rows * ASP, m = kanjiMask(ch, cols, rows);
+    if (!m) return;
+    x0 = Math.round(x0); y0 = Math.round(y0);
+    for (let r = 0; r < rows; r++) {
+      for (let q = 0; q < cols; q++) {
+        const a = m[r * cols + q];
+        if (a < 0.22 || hash(q, r, 404) > reveal) continue;
+        ovInk(x0 + q, y0 + r, a > 0.75 ? "#" : a > 0.5 ? "%" : a > 0.35 ? "+" : ".", v * (0.55 + 0.45 * a));
+      }
+    }
+  }
+
+  // ---------- ash: a burning castle in the first snow
+  const ash = {
+    name: "ash",
+    prep(t, k) {
+      const s = { t, k };
+      s.ground = H - Math.max(4, Math.floor(H * 0.16));
+      s.cx = W * 0.66;
+      s.bw = Math.min(W * 0.34, H * 0.95);
+      s.th = Math.max(3, Math.round(H * 0.075));
+      s.rh = Math.max(2, Math.round(H * 0.04));
+      s.base = Math.max(2, Math.round(H * 0.06));
+      s.top = s.ground - s.base - 4 * (s.th + s.rh);
+      s.mx = W * 0.22; s.my = H * 0.2; s.mr = Math.max(3, H * 0.1) * ASP;
+      snow(t, k, 120, s.ground);
+      for (let i = 0; i < 40; i++) {
+        const sp = 0.6 + hash(i, 1, k + 3);
+        const ey = s.top + 2 - mod(hash(i, 2, k + 3) * H * 0.5 + t * 3 * sp, H * 0.5);
+        const ex = s.cx + (hash(i, 3, k + 3) - 0.5) * s.bw * 0.5 + Math.sin(t * 2 + i) * 2 + (s.top - ey) * 0.3;
+        const b = 0.5 + 0.5 * Math.sin(t * 5 + i * 3);
+        ovInk(ex, ey, b > 0.6 ? "*" : ".", 150 + 100 * b);
+      }
+      return s;
+    },
+    cell(x, y, s) {
+      const t = s.t, g = s.ground, dx = x - s.cx;
+      if (y >= g) {
+        bgv(mix(78, 40, (y - g) / (H - g)));
+        const h = hash(x, y, s.k);
+        if (y === g) ink(h > 0.5 ? "_" : "-", 225);
+        else if (h > 0.9) ink(h > 0.97 ? "*" : ".", 200);
+        return;
+      }
+      if (y >= g - s.base) {
+        const r = y - (g - s.base), half = s.bw * 0.55 + r * 1.2;
+        if (Math.abs(dx) <= half) {
+          bgv(22);
+          if (Math.abs(dx) > half - 1) ink(dx < 0 ? "/" : "\\", 170);
+          else ink(mod(x + (r % 2) * 2, 4) === 0 ? "|" : "_", 90);
+          return;
+        }
+      } else if (y >= s.top - 3) {
+        const yy = g - s.base - y - 1;
+        const tier = Math.floor(yy / (s.th + s.rh)), local = yy - tier * (s.th + s.rh);
+        if (tier < 4) {
+          const w = (s.bw * (1 - tier * 0.2)) / 2;
+          if (local < s.th) {
+            if (Math.abs(dx) <= w) {
+              bgv(14);
+              if (Math.abs(dx) > w - 1) { ink("|", 150); return; }
+              if (mod(Math.round(dx), 4) === 0 && local === Math.floor(s.th / 2)) {
+                const f = 0.6 + 0.4 * Math.sin(t * 6 + x * 3 + tier);
+                ink("#", 255 * f); addBgv(200, 0.35 * f);
+                return;
+              }
+              if (hash(x, y, 7) > 0.9) ink(".", 70);
+              return;
+            }
+          } else {
+            const rr = local - s.th, half = w + 3 - rr * ((w * 0.45) / s.rh);
+            if (Math.abs(dx) <= half) {
+              bgv(10);
+              if (rr === 0) ink(Math.abs(dx) > half - 1.5 ? "~" : "_", 210);
+              else if (Math.abs(dx) > half - 1) ink(dx < 0 ? "/" : "\\", 220);
+              else ink("=", 80);
+              return;
+            }
+          }
+        } else if (local < 3 && Math.abs(dx) < 0.6) {
+          bgv(10); ink(local === 2 ? "^" : "|", 200);
+          return;
+        }
+      }
+      bgv(mix(8, 40, y / g));
+      if (y < s.top + 2) {
+        const rise = s.top + 2 - y, sx = s.cx + rise * 0.35, spread = s.bw * 0.12 + rise * 0.45;
+        if (Math.abs(x - sx) < spread) {
+          const n = fbm(x * 0.07 - t * 0.2, y * 0.15 + t * 0.5, s.k + 2) * (1 - Math.abs(x - sx) / spread);
+          if (n > 0.32) {
+            addBgv(90, n * 0.6);
+            if (n > 0.45) { ink(n > 0.55 ? "%" : "~", 90 + n * 120); return; }
+          }
+        }
+      }
+      const d = Math.hypot(x - s.mx, (y - s.my) * ASP);
+      addBgv(150, Math.exp(-d / (s.mr * 2)) * 0.5);
+      if (d < s.mr) {
+        const cr = vnoise(x * 0.4, y * 0.8, 9);
+        ink(cr > 0.6 ? "o" : "@", 250 - cr * 80 - (d / s.mr) * 30);
+        return;
+      }
+      if (hash(x, y, s.k + 1) > 0.988) ink(".", 200);
+    },
+  };
+
+  // ---------- bamboo: three layers of swaying stalks in the mist
+  const BAMBOO = [
+    { id: 1, slot: 6, speed: 1, w: 1, v: 60, node: 7, bg: 32 },
+    { id: 2, slot: 10, speed: 2.5, w: 2, v: 130, node: 6, bg: 26 },
+    { id: 3, slot: 16, speed: 5, w: 3, v: 225, node: 5, bg: 20 },
+  ];
+  function stalk(L, sl, k) {
+    return {
+      sx: sl * L.slot + 1 + hash(sl, 1, k + L.id) * (L.slot - 2 - L.w),
+      on: hash(sl, 2, k + L.id) > 0.3,
+      ph: Math.floor(hash(sl, 3, k + L.id) * L.node),
+    };
+  }
+  const bamboo = {
+    name: "bamboo",
+    prep(t, k) {
+      const s = { t, k };
+      s.ground = H - Math.max(3, Math.floor(H * 0.1));
+      for (let li = 1; li <= 2; li++) {
+        const L = BAMBOO[li], off = t * L.speed;
+        for (let sl = Math.floor(off / L.slot) - 1; sl <= Math.floor((off + W) / L.slot) + 1; sl++) {
+          const st = stalk(L, sl, k);
+          if (!st.on) continue;
+          for (let n = 0; n < 4; n++) {
+            const ny = Math.floor(H * 0.06 + hash(sl, 10 + n, k) * H * 0.55);
+            const sway = Math.round(Math.sin(t * 2 + sl + n) * (1 - ny / H) * 1.5);
+            const x0 = Math.round(st.sx - off + sway);
+            if (hash(sl, 20 + n, k) > 0.5) { ovInkText(x0 + L.w, ny, "--.", L.v); ovInkText(x0 + L.w, ny + 1, " `-", L.v * 0.8); }
+            else { ovInkText(x0 - 3, ny, ".--", L.v); ovInkText(x0 - 3, ny + 1, "-' ", L.v * 0.8); }
+          }
+        }
+      }
+      for (let i = 0; i < 14; i++) {
+        const lx = mod(hash(i, 1, k + 8) * W - t * 4, W + 4) - 2;
+        const ly = mod(hash(i, 2, k + 8) * H + t * 2, H);
+        ovInk(lx, ly, Math.sin(t * 3 + i) > 0 ? "~" : "-", 150);
+      }
+      return s;
+    },
+    cell(x, y, s) {
+      const t = s.t;
+      if (y >= s.ground) {
+        bgv(mix(30, 18, (y - s.ground) / (H - s.ground)));
+        const h = hash(Math.floor(x + t * 5), y, s.k);
+        if (h > 0.8) ink(h > 0.93 ? "," : ".", 110);
+        return;
+      }
+      for (let li = 2; li >= 0; li--) {
+        const L = BAMBOO[li], X = x + t * L.speed, sl = Math.floor(X / L.slot);
+        for (let q = sl - 1; q <= sl; q++) {
+          const st = stalk(L, q, s.k);
+          if (!st.on) continue;
+          const lx = X - st.sx - Math.sin(t * 1.2 + q) * Math.pow(1 - y / H, 2) * 2;
+          if (lx >= 0 && lx < L.w) {
+            bgv(L.bg);
+            if (mod(y + st.ph, L.node) === 0) ink("=", L.v);
+            else if (L.w === 1 || lx < 1 || lx >= L.w - 1) ink("|", L.v);
+            else ink(":", L.v * 0.6);
+            return;
+          }
+        }
+      }
+      const u = y / s.ground;
+      bgv(mix(14, 48, u));
+      const fog = fbm(x * 0.03 + t * 0.15, y * 0.1, s.k + 4);
+      addBgv(110, smooth(0.45, 0.8, fog) * 0.35 * u);
+      if (fog > 0.72 && hash(x, y, 3) > 0.6) ink("-", 80);
+    },
+  };
+
+  // ---------- bridge of rain: arched bridge, river, lightning
+  const bridge = {
+    name: "bridge of rain",
+    prep(t, k) {
+      const s = { t, k };
+      s.base = Math.floor(H * 0.74);
+      const n = Math.floor(t * 1.3), ph = mod(t * 1.3, 1);
+      s.flash = hash(n, 1, k + 5) > 0.7 && ph < 0.18 ? (1 - ph / 0.18) * 0.5 : 0;
+      if (s.flash > 0.1) {
+        let bx = W * (0.15 + 0.7 * hash(n, 2, k));
+        for (let y = 0; y < H * 0.42; y++) {
+          const step = (hash(n, y, k + 9) - 0.5) * 3;
+          bx += step;
+          ovInk(bx, y, step > 0 ? "\\" : "/", 255);
+          glow(bx, y, 4, 255, 255, 255, 0.25 * s.flash);
+        }
+      }
+      return s;
+    },
+    deck(x, s) { return s.base - Math.sin(Math.PI * clamp(x / W, 0, 1)) * H * 0.09; },
+    cell(x, y, s) {
+      const t = s.t, wl = s.base + 3, f = Math.floor(this.deck(x, s));
+      if (y >= wl) {
+        bgv(mix(22, 6, (y - wl) / (H - wl)));
+        if (Math.sin(x * 0.5 + t * 3 + y * 1.9) > 0.9) ink("~", 90);
+        else if (hash(x, y, Math.floor(t * 6)) > 0.97) ink(".", 160);
+      } else {
+        bgv(mix(10, 34, y / wl));
+        const ridge = H * 0.52 - H * 0.14 * fbm(x * 0.025, 1, s.k);
+        if (y >= ridge) { bgv(24); if (y - ridge < 1) ink("_", 70); }
+      }
+      for (const px of [Math.round(W * 0.3), Math.round(W * 0.7)]) {
+        if (y > f + 1 && Math.abs(x - px) <= 1) { bgv(16); ink("|", 150); }
+      }
+      if (y === f) { bgv(18); ink("=", 220); }
+      else if (y === f + 1) { bgv(14); ink("#", 110); }
+      else if (y === f - 3) ink("_", 200);
+      else if ((y === f - 1 || y === f - 2) && mod(x, 9) === 0) ink("|", 180);
+      if (s.flash) addBgv(255, s.flash);
+      if (rainAt(x, y, t, s.k, 9, 0.87, 26)) ink("|", 120);
+    },
+  };
+
+  // ---------- snow plain: far mountains, falling snow
+  const plain = {
+    name: "snow plain",
+    prep(t, k) {
+      const s = { t, k, flash: 0 };
+      s.ground = Math.floor(H * 0.7);
+      snow(t, k, 140, H);
+      return s;
+    },
+    ridge(X, s) { return s.ground - H * (0.12 + 0.06 * Math.sin(X * 0.05 + s.k) + 0.04 * vnoise(X * 0.15, 2, s.k)); },
+    cell(x, y, s) {
+      const g = s.ground;
+      if (y >= g) {
+        bgv(mix(95, 55, (y - g) / (H - g)));
+        const h = hash(x, y, s.k);
+        if (y === g) ink("_", 200);
+        else if (h > 0.92) ink(".", 170);
+      } else {
+        bgv(mix(12, 60, y / g));
+        const r1 = this.ridge(x, s);
+        if (y >= r1) {
+          bgv(36);
+          if (y - r1 < 1) ink(slopeChar((X) => this.ridge(X, s), x, 0), 140);
+        } else if (hash(x, y, s.k + 2) > 0.99) ink(".", 180);
+      }
+      if (s.flash) addBgv(255, s.flash);
+    },
+  };
+
+  // ---------- the old pine: a grave, a planted sword, a crow
+  const GRAVE_NAME = "DAISUKE";
+  const grave = {
+    name: "the old pine",
+    prep(t, k) {
+      const s = { t, k };
+      s.ground = Math.floor(H * 0.74);
+      s.gx = Math.floor(W * 0.56);
+      const top = s.ground - GRAVE_NAME.length - 3;
+      ovInkText(s.gx, top, " _____ ", 220);
+      for (let i = 0; i < GRAVE_NAME.length; i++) ovInkText(s.gx, top + 1 + i, "|  " + GRAVE_NAME[i] + "  |", 200);
+      ovInkText(s.gx, top + GRAVE_NAME.length + 1, "|_____|", 200);
+      ovInkText(s.gx - 1, top + GRAVE_NAME.length + 2, "[_______]", 170);
+      const sx = s.gx - 4;
+      ovInk(sx, top - 2, "o", 200);
+      for (let r = 0; r < 3; r++) ovInk(sx, top - 1 + r, "#", 150);
+      ovInkText(sx - 1, top + 2, "-+-", 230);
+      for (let r = top + 3; r < s.ground; r++) ovInk(sx, r, "|", 245);
+      glow(sx, top + 6, 5, 255, 255, 255, 0.15);
+      ovInkText(s.gx + 2, top - 1, Math.sin(t * 3) > 0.7 ? "\\v/" : " v ", 235);
+      snow(t, k, 150, H);
+      s.stoneTop = top;
+      return s;
+    },
+    cell(x, y, s) {
+      const t = s.t, g = s.ground;
+      if (y > g) {
+        bgv(mix(100, 60, (y - g) / (H - g)));
+        if (hash(x, y, s.k) > 0.93) ink(".", 170);
+        return;
+      }
+      const ty = (g - y) / (H * 0.55);
+      if (ty <= 1) {
+        const tx = W * 0.18 + Math.sin(ty * 2.2) * W * 0.08, tw = 2.2 - ty * 1.5;
+        if (Math.abs(x - tx) < tw) { bgv(14); ink(Math.abs(x - tx) > tw - 1 ? (x < tx ? "(" : ")") : "#", 150); return; }
+      }
+      for (let i = 0; i < 6; i++) {
+        const py = g - H * (0.25 + i * 0.07), pt = (g - py) / (H * 0.55);
+        const pcx = W * 0.18 + Math.sin(pt * 2.2) * W * 0.08 + (hash(i, 1, s.k) - 0.3) * W * 0.18 + Math.sin(t + i) * 0.5;
+        const prx = W * (0.12 - i * 0.012), pry = 1.6 + hash(i, 2, s.k);
+        const q = ((x - pcx) / prx) ** 2 + ((y - py) / pry) ** 2;
+        if (q < 1) {
+          const tex = fbm(x * 0.3, y * 0.6, 5);
+          bgv(20 + tex * 20);
+          ink(tex > 0.55 ? "~" : tex > 0.4 ? "=" : "-", 100 + tex * 120);
+          return;
+        }
+      }
+      if (y === g) { bgv(100); ink("_", 210); return; }
+      bgv(mix(10, 45, y / g));
+      const d = Math.hypot(x - W * 0.42, (y - H * 0.16) * ASP), mr = Math.max(3, H * 0.08) * ASP;
+      addBgv(140, Math.exp(-d / (mr * 2)) * 0.45);
+      if (d < mr) { ink(vnoise(x * 0.4, y * 0.8, 3) > 0.6 ? "o" : "@", 235 - (d / mr) * 30); return; }
+      if (hash(x, y, s.k + 1) > 0.989) ink(".", 200);
+    },
+  };
+
+  // ================================================================ STORY: THE LAST OATH
+  const BIG_SAMURAI = ["                         \\   /      ____________________________________", "                    (@@@@@@@@@@@@@O=====================================", "                   //  .-=====-. \\\\", "                //    /|=======|\\   \\\\", "             //      /_|=^===^=|_\\     \\\\", "          ((            |\\_V_/|           ))", "           \\\\           |_|||_|          //", "             \\\\          \\___/         //", "      _________ ______________________ _________", "     |=========||##|##|##|##|##|##|##||=========|", "     |=========||##|##|##|##|##|##|##||=========|", "     |=========||##|##|##|##|##|##|##||=========|", "      \\_______/ |##|##|##|##|##|##|##| \\_______/", "                |##|##|##|##|##|##|##|", "        \\\\      |____________________|", "          \\\\  <======================>", "            \\\\/|_|_|_|_|_|_|_|_|_|_|\\", "             / |_|_|_|_|_|_|_|_|_|_| \\", "            /  |_|_|_|_|_|_|_|_|_|_|  \\", "           /   /                 \\   \\", "          /   /                   \\   \\", "         /   /                     \\   \\", "        /   /                       \\   \\", "       /___/                         \\___\\", "       |=|=|                         |=|=|", "      /  | |                         | |  \\", "    __/___|_|                         |_|___\\__", "   /_________|                       |_________\\"];
+  const bigShade = (ch, r, c) => (r <= 1 && c >= 35 ? 255 : ch === "#" ? 105 : ch === "@" ? 140 : ch === "=" ? 190 : ch === "_" ? 205 : 240);
+
+  const RONIN = ["    ___     ", " __/___\\__  ", "    (_)     ", "   /|#|\\    ", "  / |#| \\   ", "    |#|=====-", "    |_|     "];
+  const LEGS = [["   /   \\    ", "  /     \\   "], ["    | |     ", "    | |     "]];
+  const DAISUKE = mirror(["   [===]    ", "   |=-=|    ", "    (_)     ", "   /|#|\\    ", "  / |#| \\   ", "    |#|=====-", "    |_|     ", "   /   \\    ", "  /     \\   "]);
+  const FALLEN = ["                   ___ ", "   -=====o    __  [===]", " _/|#|#|#|#|#|#|#|_|   ", "/_____________________\\"];
+  const KNEEL = ["   ___    ", "__/___\\__ ", "   (_)    ", "  /|#|\\   ", " / |#|  \\ ", " __|_|__\\ ", "/________\\"];
+
+  function ronin(x, top, t, walking) {
+    ovArt(RONIN, x, top);
+    ovArt(LEGS[walking ? mod(Math.floor(t * 4), 2) : 1], x, top + RONIN.length);
+  }
+
+  function wrap(text, w) {
+    const out = [];
+    let line = "";
+    for (const word of text.split(" ")) {
+      if (line && line.length + 1 + word.length > w) { out.push(line); line = word; }
+      else line = line ? line + " " + word : word;
+    }
+    if (line) out.push(line);
+    return out;
+  }
+  function caption(p, a, b, texts) {
+    if (p < a || p >= b) return;
+    const q = (p - a) / (b - a);
+    const typed = clamp(q / 0.4, 0, 1);
+    const fade = q > 0.88 ? (1 - q) / 0.12 : q < 0.05 ? q / 0.05 : 1;
+    const maxw = Math.max(16, Math.min(W - 6, 58));
+    const lines = [];
+    for (const tx of texts) for (const l of wrap(tx, maxw)) lines.push({ l, title: tx === tx.toUpperCase() });
+    const total = lines.reduce((n, o) => n + o.l.length, 0);
+    let shown = Math.floor(typed * total);
+    const bw = Math.max(...lines.map((o) => o.l.length)) + 4;
+    const x0 = Math.floor((W - bw) / 2), y0 = Math.max(4, Math.floor(H * 0.08));
+    for (let y = y0 - 1; y <= y0 + lines.length; y++) {
+      if (y < 0 || y >= H) continue;
+      for (let x = x0; x < x0 + bw; x++) {
+        if (x < 0 || x >= W) continue;
+        OV_DARK[y * W + x] = Math.max(OV_DARK[y * W + x], fade);
+        if (fade > 0.5) OV_CH[y * W + x] = 0; // nothing shows through the caption box
+      }
+    }
+    lines.forEach((o, r) => {
+      const lx = Math.floor((W - o.l.length) / 2), n = Math.min(o.l.length, shown);
+      shown -= n;
+      const v = (o.title ? 255 : 215) * fade;
+      ovInkText(lx, y0 + r, o.l.slice(0, n), v);
+      if (n > 0 && n < o.l.length) ovInk(lx + n, y0 + r, "_", 255 * fade);
+    });
+  }
+  function chapter(base, name, fn) {
+    return {
+      name,
+      prep(t, k) {
+        const s = base.prep(t, k);
+        // p hits 1 when the melt into the next scene begins, so text stays whole.
+        fn(t, k, s, (t - k * SCENE_LEN) / (SCENE_LEN - FADE));
+        return s;
+      },
+      cell(x, y, s) { base.cell(x, y, s); },
+    };
+  }
+
+  const story = [
+    chapter(ash, "I · ash", (t, k, s, p) => {
+      ronin(mix(-12, W * 0.28, smooth(0, 0.6, p)), s.ground - 9, t, p < 0.6);
+      caption(p, 0.0, 0.5, ["THE LAST OATH", "The castle burned on the night of the first snow."]);
+      caption(p, 0.5, 1.0, ["Ren, the last samurai of Lord Asano, swore to find the traitor."]);
+    }),
+    chapter(bamboo, "II · seven winters", (t, k, s, p) => {
+      ronin(mix(-12, W + 2, clamp(p, 0, 1)), s.ground - 9, t, true);
+      caption(p, 0.0, 0.5, ["For seven winters he walked the bamboo roads."]);
+      caption(p, 0.5, 1.0, ["He forgot his own face. He kept only the oath."]);
+    }),
+    chapter(bridge, "III · bridge of rain", (t, k, s, p) => {
+      const kr = Math.floor(Math.min(H * 0.45, (W * 0.36) / ASP));
+      drawKanji("侍", W - kr * ASP - 2, Math.floor(H * 0.2), kr, 210, smooth(0.05, 0.5, p));
+      const cx = Math.max(W * 0.36, 28), x0 = Math.round(cx - 27);
+      const top = Math.floor(bridge.deck(cx, s)) - BIG_SAMURAI.length;
+      ovArt(BIG_SAMURAI, x0, top, bigShade);
+      if (s.flash > 0.1) glow(x0 + 52, top + 1, 10, 255, 255, 255, 0.5);
+      caption(p, 0.0, 0.5, ["On the bridge of rain, the traitor was waiting."]);
+      caption(p, 0.5, 1.0, ["He lifted his mask. It was Daisuke, Ren's own brother."]);
+    }),
+    chapter(plain, "IV · one cut", (t, k, s, p) => {
+      const top = s.ground - 9, xD = Math.round(W * 0.6);
+      const dash = smooth(0.45, 0.52, p);
+      const xR = mix(W * 0.3, W * 0.74, dash);
+      s.flash = Math.exp(-Math.abs(p - 0.5) * 30) * 0.85;
+      if (dash > 0.02 && dash < 0.98) for (let i = 1; i < 10; i++) ovInkText(Math.round(xR - i * 3), top + 3 + (i % 3), "--", 200 - i * 15);
+      if (p < 0.62) ovArt(DAISUKE, xD, top);
+      else {
+        ovArt(FALLEN, xD - 8, s.ground - FALLEN.length + 1);
+        for (let i = 0; i < 14; i++) ovInk(xD - 6 + hash(i, 1, 9) * 20, s.ground + 1 + hash(i, 2, 9) * 3, hash(i, 3, 9) > 0.5 ? "*" : ".", 25);
+      }
+      ronin(xR, top, t, false);
+      if (p > 0.48 && p < 0.75) {
+        const a = 1 - (p - 0.48) / 0.27;
+        for (let i = -14; i <= 14; i++) ovInk(xD + 5 + i, top + 4 + i * 0.45, "/", 255 * a);
+      }
+      caption(p, 0.0, 0.42, ["\"Brother, our lord was cruel. I set us free.\""]);
+      caption(p, 0.42, 0.7, ["One cut. The world went white."]);
+      caption(p, 0.7, 1.0, ["Daisuke smiled, and fell into the snow."]);
+    }),
+    chapter(grave, "V · the old pine", (t, k, s, p) => {
+      ovArt(KNEEL, s.gx - 17, s.ground - KNEEL.length + 1);
+      const kr = Math.floor(Math.min(H * 0.32, (W * 0.26) / ASP));
+      drawKanji("終", W - kr * ASP - 3, Math.floor(H * 0.12), kr, 225, smooth(0.6, 0.95, p));
+      caption(p, 0.0, 0.3, ["Ren buried his brother beneath the old pine."]);
+      caption(p, 0.3, 0.55, ["He had kept his oath."]);
+      caption(p, 0.55, 0.8, ["And lost everything it was meant to protect."]);
+      caption(p, 0.8, 1.0, ["~ THE END ~", "keep scrolling: the snow keeps falling"]);
+    }),
+  ];
+
+  const SCENES = [...story, ash, bamboo, bridge, plain, grave];
+
+  // ================================================================ render
+
+  function renderScene(k, t, buf) {
+    const sc = SCENES[k % SCENES.length];
+    OV_CH.fill(0); GL.fill(0); OV_DARK.fill(0);
+    const st = sc.prep(t, k);
+    for (let y = 0; y < H; y++) {
+      if (sc.row) sc.row(y, st);
+      for (let x = 0; x < W; x++) {
+        oc = 32; ofr = ofg = ofb = 0; obr = obg = obb = 0;
+        sc.cell(x, y, st);
+        const i = y * W + x, j = i * 3;
+        if (OV_CH[i]) { oc = OV_CH[i]; ofr = OV_F[j]; ofg = OV_F[j + 1]; ofb = OV_F[j + 2]; }
+        buf.ch[i] = oc;
+        if (oc === 32) { buf.f[j] = buf.f[j + 1] = buf.f[j + 2] = 0; }
+        else { buf.f[j] = ofr; buf.f[j + 1] = ofg; buf.f[j + 2] = ofb; }
+        buf.b[j] = obr + GL[j]; buf.b[j + 1] = obg + GL[j + 1]; buf.b[j + 2] = obb + GL[j + 2];
+        if (OV_DARK[i]) {
+          const d = 1 - 0.78 * OV_DARK[i];
+          buf.b[j] *= d; buf.b[j + 1] *= d; buf.b[j + 2] *= d;
+          if (!OV_CH[i] && OV_DARK[i] > 0.5) { buf.ch[i] = 32; buf.f[j] = buf.f[j + 1] = buf.f[j + 2] = 0; }
+        }
+      }
+    }
+  }
+
+  // Each scene lasts SCENE_LEN steps; the last FADE steps melt into the next.
+  const PX_PER_STEP = 120;
+  const SCENE_LEN = 14;
+  const FADE = 4;
+  function frame(t) {
+    const k = Math.floor(t / SCENE_LEN);
+    const local = t - k * SCENE_LEN;
+    renderScene(k, t, A);
+    const m = (local - (SCENE_LEN - FADE)) / FADE;
+    if (m <= 0) return { buf: A, k };
+    renderScene(k + 1, t, B);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x, j = i * 3;
+        const src = hash(x, y, 77) * 0.5 + (y / H) * 0.5 < m ? B : A;
+        OUT.ch[i] = src.ch[i];
+        OUT.f[j] = src.f[j]; OUT.f[j + 1] = src.f[j + 1]; OUT.f[j + 2] = src.f[j + 2];
+        OUT.b[j] = src.b[j]; OUT.b[j + 1] = src.b[j + 1]; OUT.b[j + 2] = src.b[j + 2];
+      }
+    }
+    return { buf: OUT, k: m > 0.5 ? k + 1 : k };
+  }
+  function bufText(buf) {
+    const rows = [];
+    for (let y = 0; y < H; y++) rows.push(String.fromCharCode.apply(null, buf.ch.subarray(y * W, y * W + W)));
+    return rows.join("\n");
+  }
+
+  /*__DOM__*/
+  const FONT = '"Menlo", "Consolas", "DejaVu Sans Mono", monospace';
+  const palettes = [
+    null,    // white ink on night
+    "paper", // black ink on paper
+  ];
+  let pIndex = 0;
+  const hex = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+
+  const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  const glyphCv = document.createElement("canvas"), gctx = glyphCv.getContext("2d");
+  const fgCv = document.createElement("canvas"), fctx = fgCv.getContext("2d");
+  const bgCv = document.createElement("canvas"), bctx = bgCv.getContext("2d");
+  const atlas = document.createElement("canvas"), actx = atlas.getContext("2d");
+  const ATL = 16;
+  const slotOf = new Int16Array(65536);
+  let nSlots = 0, cwp = 8, chp = 14, fgImg, bgImg;
+
+  function setup() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const fs = innerWidth < 600 ? 11 : 14;
+    ctx.font = fs + "px " + FONT;
+    const cw = ctx.measureText("M").width;
+    cwp = Math.max(1, Math.round(cw * dpr));
+    chp = Math.max(1, Math.round(fs * 1.12 * dpr));
+    alloc(Math.ceil((innerWidth * dpr) / cwp), Math.ceil((innerHeight * dpr) / chp));
+    cv.width = glyphCv.width = W * cwp;
+    cv.height = glyphCv.height = H * chp;
+    cv.style.width = (W * cwp) / dpr + "px";
+    cv.style.height = (H * chp) / dpr + "px";
+    fgCv.width = bgCv.width = W; fgCv.height = bgCv.height = H;
+    fgImg = fctx.createImageData(W, H); bgImg = bctx.createImageData(W, H);
+    atlas.width = ATL * cwp; atlas.height = ATL * chp;
+    actx.clearRect(0, 0, atlas.width, atlas.height);
+    actx.font = fs * dpr + "px " + FONT;
+    actx.textAlign = "center"; actx.textBaseline = "middle"; actx.fillStyle = "#fff";
+    slotOf.fill(-1); nSlots = 0;
+  }
+  function slot(c) {
+    let s = slotOf[c];
+    if (s >= 0) return s;
+    if (nSlots >= ATL * ATL) return slotOf[63] >= 0 ? slotOf[63] : 0;
+    s = nSlots++; slotOf[c] = s;
+    actx.fillText(String.fromCharCode(c), (s % ATL) * cwp + cwp / 2, Math.floor(s / ATL) * chp + chp / 2);
+    return s;
+  }
+
+  function paint(buf) {
+    const fd = fgImg.data, bd = bgImg.data, p = palettes[pIndex];
+    for (let i = 0, j = 0, q = 0; i < N; i++, j += 3, q += 4) {
+      let fr = buf.f[j], fg = buf.f[j + 1], fb = buf.f[j + 2];
+      let br = buf.b[j], bg = buf.b[j + 1], bb = buf.b[j + 2];
+      // Strictly black and white: keep only brightness.
+      const lf = 0.3 * fr + 0.59 * fg + 0.11 * fb, lb = 0.3 * br + 0.59 * bg + 0.11 * bb;
+      if (p === "paper") {
+        fr = fg = fb = 18 + (255 - lf) * 0.6;
+        br = bg = bb = 238 - Math.min(255, lb) * 0.55;
+      } else {
+        fr = fg = fb = lf;
+        br = bg = bb = lb;
+      }
+      fd[q] = fr; fd[q + 1] = fg; fd[q + 2] = fb; fd[q + 3] = 255;
+      bd[q] = br; bd[q + 1] = bg; bd[q + 2] = bb; bd[q + 3] = 255;
+    }
+    fctx.putImageData(fgImg, 0, 0);
+    bctx.putImageData(bgImg, 0, 0);
+
+    // White glyph mask, then tint it with the per-cell colour image.
+    gctx.globalCompositeOperation = "source-over";
+    gctx.clearRect(0, 0, glyphCv.width, glyphCv.height);
+    for (let y = 0, i = 0; y < H; y++) {
+      for (let x = 0; x < W; x++, i++) {
+        const c = buf.ch[i];
+        if (c === 32) continue;
+        const s = slot(c);
+        gctx.drawImage(atlas, (s % ATL) * cwp, Math.floor(s / ATL) * chp, cwp, chp, x * cwp, y * chp, cwp, chp);
+      }
+    }
+    gctx.globalCompositeOperation = "source-in";
+    gctx.imageSmoothingEnabled = false;
+    gctx.drawImage(fgCv, 0, 0, W, H, 0, 0, glyphCv.width, glyphCv.height);
+
+    // Soft painted background, a bloom of the glyph colours, then the glyphs.
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(bgCv, 0, 0, W, H, 0, 0, cv.width, cv.height);
+    if (!p) {
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.3;
+      ctx.drawImage(fgCv, 0, 0, W, H, 0, 0, cv.width, cv.height);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(glyphCv, 0, 0);
+  }
+
+  const sceneLabel = document.getElementById("scene");
+  const spacer = document.getElementById("spacer");
+  let shown = null;
+
+  function draw() {
+    const t = Math.max(0, scrollY) / PX_PER_STEP;
+    const f = frame(t);
+    paint(f.buf);
+    shown = f.buf;
+    sceneLabel.textContent = SCENES[f.k % SCENES.length].name + " · #" + f.k;
+  }
+
+  // Infinite scroll: grow the page whenever the bottom gets close.
+  function grow() {
+    const need = scrollY + innerHeight * 4;
+    if (spacer.offsetHeight < need) spacer.style.height = need + innerHeight * 4 + "px";
+  }
+
+  let pending = false;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      grow();
+      draw();
+    });
+  }
+  addEventListener("scroll", schedule, { passive: true });
+  addEventListener("resize", () => { setup(); schedule(); });
+
+  setup();
+  grow();
+  draw();
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { setup(); draw(); });
+
+  document.getElementById("palette").addEventListener("click", () => {
+    pIndex = (pIndex + 1) % palettes.length;
+    const paper = palettes[pIndex] === "paper";
+    document.body.classList.toggle("paper", paper);
+    document.documentElement.style.setProperty("--fg", paper ? "#222222" : "#e8e8e8");
+    document.documentElement.style.setProperty("--bg", paper ? "#ecebe6" : "#0b0b0b");
+    draw();
+  });
+
+  document.getElementById("save").addEventListener("click", () => {
+    const blob = new Blob([bufText(shown)], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "the-last-oath.txt";
+    a.click();
+  });
+})();
+</script>
+</body>
+</html>

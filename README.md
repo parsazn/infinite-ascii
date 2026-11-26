@@ -18,6 +18,20 @@ The scroll opens with a short story in five chapters. The words type themselves 
 
 After "The End", the world goes on.
 
+## Second page: The Last Oath (black and white)
+
+**Live:** https://parsazn.github.io/infinite-ascii/tragedy.html
+
+A tragedy told in ink, strictly black and white. The **ink** button switches between white ink on night and black ink on paper.
+
+1. **Ash**: the castle burns on the night of the first snow. Ren, the last samurai of Lord Asano, swears to find the traitor.
+2. **Seven winters**: he walks the bamboo roads. He forgets his own face and keeps only the oath.
+3. **Bridge of rain**: in a large sword-raised stance beside a brush kanji 侍, Ren meets the traitor. It is his brother, Daisuke.
+4. **One cut**: "Brother, our lord was cruel. I set us free." The world goes white. Daisuke falls into the snow.
+5. **The old pine**: Ren buries his brother, his sword planted in the snow. He kept his oath, and lost everything it was meant to protect. 終.
+
+After the end, the snow keeps falling through the empty scenes.
+
 ## Scenes
 
 1. **Moonlit sea**: sailboat, lighthouse beam, moon path, shooting stars

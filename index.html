@@ -41,6 +41,8 @@
     font-size: 12px;
   }
   button:hover { background: rgba(255,255,255,0.12); }
+  .story-link { color: #fff; opacity: 0.7; text-decoration: none; font-size: 12px; }
+  .story-link:hover { opacity: 1; }
   /* One full-screen canvas; the page under it only exists to scroll. */
   #cv {
     position: fixed;
@@ -57,6 +59,7 @@
   <span class="hint">scroll down forever — scroll up to rewind</span>
   <button id="palette">palette</button>
   <button id="save">save view</button>
+  <a class="story-link" href="tragedy.html">a tragedy in ink →</a>
   <span id="scene"></span>
 </header>
 <canvas id="cv"></canvas>
@@ -933,7 +936,11 @@
     const x0 = Math.floor((W - bw) / 2), y0 = Math.max(4, Math.floor(H * 0.08));
     for (let y = y0 - 1; y <= y0 + lines.length; y++) {
       if (y < 0 || y >= H) continue;
-      for (let x = x0; x < x0 + bw; x++) if (x >= 0 && x < W) OV_DARK[y * W + x] = Math.max(OV_DARK[y * W + x], fade);
+      for (let x = x0; x < x0 + bw; x++) {
+        if (x < 0 || x >= W) continue;
+        OV_DARK[y * W + x] = Math.max(OV_DARK[y * W + x], fade);
+        if (fade > 0.5) OV_CH[y * W + x] = 0; // nothing shows through the caption box
+      }
     }
     lines.forEach((o, r) => {
       const lx = Math.floor((W - o.l.length) / 2);

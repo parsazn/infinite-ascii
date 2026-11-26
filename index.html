@@ -122,11 +122,13 @@
   const ASP = 2;          // one row is about two columns tall
   let W = 110, H = 44, N = W * H;
   let OV_CH, OV_F, GL;    // overlay chars, overlay colours, glow light
+  let OV_DARK;            // 0..1 darkening behind story captions
   let A, B, OUT;          // scene buffers
   function makeBuf() { return { ch: new Uint16Array(N), f: new Uint8ClampedArray(N * 3), b: new Float32Array(N * 3) }; }
   function alloc(w, h) {
     W = w; H = h; N = W * H;
     OV_CH = new Uint16Array(N); OV_F = new Uint8ClampedArray(N * 3); GL = new Float32Array(N * 3);
+    OV_DARK = new Float32Array(N);
     A = makeBuf(); B = makeBuf(); OUT = makeBuf();
   }
 
@@ -874,8 +876,150 @@
     };
   }
 
+  // ================================================================ STORY
+  // "The Samurai's Search": five chapters painted over the scenes above.
+  // p = 0..1 is progress through the chapter, so the story rewinds too.
+
+  const SAM = {
+    rows: ["   ___   ", " _/___\\_ ", "   (_)   ", "  /|#|\\  ", " / |#|==-", "   /^\\   "],
+    mask: ["   hhh   ", " hhhhhhh ", "   fff   ", "  kkKkk  ", " k kKksss", "   lll   "],
+  };
+  const SAM_LEGS = [
+    { rows: ["  /   \\  "], mask: ["  l   l  "] },
+    { rows: ["   | |   "], mask: ["   l l   "] },
+  ];
+  const SAM_PAL = { h: [215, 180, 115], f: [235, 195, 155], k: [190, 45, 55], K: [70, 30, 45], s: [215, 220, 235], l: [70, 55, 70], d: [200, 200, 200] };
+  const BOY = {
+    rows: ["  o  ", " /|\\ ", " / \\ "],
+    mask: ["  f  ", " bbb ", " l l "],
+  };
+  const BOY_PAL = { f: [235, 195, 155], b: [80, 150, 235], l: [70, 55, 70], d: [200, 200, 200] };
+  const KITE = { rows: [" /\\ ", "<  >", " \\/ ", "  ~ ", "   ~"], mask: [" rr ", "rrrr", " rr ", "  t ", "   t"] };
+  const KITE_PAL = { r: [240, 50, 60], t: [255, 210, 90], d: [240, 50, 60] };
+  const STALL = {
+    rows: [" .-------. ", " | RAMEN | ", " |_______| ", "  |  o  |  ", " _|_/#\\_|_ ", "  |     |  "],
+    mask: [" rrrrrrrrr ", " r yyyyy r ", " rrrrrrrrr ", "  w  f  w  ", " wwwcccwww ", "  w     w  "],
+  };
+  const STALL_PAL = { r: [220, 60, 60], y: [255, 225, 120], w: [150, 110, 80], f: [235, 195, 155], c: [240, 240, 240], d: [200, 200, 200] };
+
+  function drawSamurai(x, top, t, walking, legs = true) {
+    ovSprite(SAM, x, top, SAM_PAL);
+    if (legs) ovSprite(SAM_LEGS[walking ? mod(Math.floor(t * 4), 2) : 1], x, top + 6, SAM_PAL);
+  }
+
+  function wrap(text, w) {
+    const out = [];
+    let line = "";
+    for (const word of text.split(" ")) {
+      if (line && line.length + 1 + word.length > w) { out.push(line); line = word; }
+      else line = line ? line + " " + word : word;
+    }
+    if (line) out.push(line);
+    return out;
+  }
+
+  // A caption types itself in as you scroll, holds, then fades.
+  function caption(p, a, b, texts) {
+    if (p < a || p >= b) return;
+    const q = (p - a) / (b - a);
+    const typed = clamp(q / 0.4, 0, 1);
+    const fade = q > 0.88 ? (1 - q) / 0.12 : q < 0.05 ? q / 0.05 : 1;
+    const maxw = Math.max(16, Math.min(W - 6, 58));
+    const lines = [];
+    for (const tx of texts) for (const l of wrap(tx, maxw)) lines.push({ l, title: tx === tx.toUpperCase() });
+    const total = lines.reduce((n, o) => n + o.l.length, 0);
+    let shown = Math.floor(typed * total);
+    const bw = Math.max(...lines.map((o) => o.l.length)) + 4;
+    const x0 = Math.floor((W - bw) / 2), y0 = Math.max(4, Math.floor(H * 0.08));
+    for (let y = y0 - 1; y <= y0 + lines.length; y++) {
+      if (y < 0 || y >= H) continue;
+      for (let x = x0; x < x0 + bw; x++) if (x >= 0 && x < W) OV_DARK[y * W + x] = Math.max(OV_DARK[y * W + x], fade);
+    }
+    lines.forEach((o, r) => {
+      const lx = Math.floor((W - o.l.length) / 2);
+      const n = Math.min(o.l.length, shown);
+      shown -= n;
+      const c = o.title ? [255, 205, 95] : [255, 240, 215];
+      ovText(lx, y0 + r, o.l.slice(0, n), c[0] * fade, c[1] * fade, c[2] * fade);
+      if (n > 0 && n < o.l.length) ovPut(lx + n, y0 + r, "_", 255 * fade, 255 * fade, 255 * fade);
+    });
+  }
+
+  function chapter(base, name, fn) {
+    return {
+      name,
+      prep(t, k) {
+        const s = base.prep(t, k);
+        // p hits 1 when the melt into the next scene begins, so text stays whole.
+        const p = (t - k * SCENE_LEN) / (SCENE_LEN - FADE);
+        fn(t, k, s, p);
+        return s;
+      },
+      cell(x, y, s) { base.cell(x, y, s); },
+    };
+  }
+
+  const story = [
+    chapter(forest, "I · sunset", (t, k, s, p) => {
+      const x = mix(-10, W * 0.85, clamp(p, 0, 1));
+      drawSamurai(x, s.ground - 7, t, true);
+      caption(p, 0.0, 0.5, ["THE SAMURAI'S SEARCH", "At sunset, old Kenji tied on his straw hat."]);
+      caption(p, 0.5, 1.0, ["His son Haru had left at dawn and never came home."]);
+    }),
+    chapter(sakura, "II · cherry hills", (t, k, s, p) => {
+      const x = mix(-10, W * 0.95, clamp(p, 0, 1));
+      drawSamurai(x, Math.round(sakura.hill(x + 4, s)) - 7, t, true);
+      const sx = W * 0.5;
+      if (x + 4 < sx - 1) ovText(sx, Math.round(sakura.hill(sx + 3, s)) - 1, "o====-", 175, 125, 75);
+      caption(p, 0.0, 0.5, ["Kenji climbed the cherry hills, calling his son's name."]);
+      caption(p, 0.5, 1.0, ["Under the old tree he found Haru's wooden sword."]);
+    }),
+    chapter(city, "III · the town", (t, k, s, p) => {
+      const stx = Math.floor(W * 0.55);
+      ovSprite(STALL, stx, s.road - 5, STALL_PAL);
+      glow(stx + 5, s.road - 4, 8, 255, 120, 60, 0.6);
+      const x = mix(-10, W + 2, clamp(p, 0, 1));
+      const talk = p > 0.5 && p < 0.72;
+      drawSamurai(talk ? stx - 9 : x, s.road - 6, t, !talk);
+      caption(p, 0.0, 0.5, ["Night fell. Rain filled the streets of the town."]);
+      caption(p, 0.5, 1.0, ["A noodle cook said: \"The boy took a boat to the sea.\""]);
+    }),
+    chapter(ocean, "IV · the crossing", (t, k, s, p) => {
+      const bx = mix(-18, W - 30, clamp(p, 0, 1));
+      const hullY = s.hz + 3 + Math.round(Math.sin(t * 2) * 0.6);
+      ovText(bx, hullY, "\\_____________/", 175, 100, 60);
+      for (let r = 1; r <= 5; r++) ovPut(bx + 10, hullY - r, "|", 150, 110, 80);
+      for (let r = 0; r < 5; r++) ovPut(bx + 11 + r, hullY - 5 + r, "\\", 245, 235, 210);
+      ovText(bx + 11, hullY - 1, "____", 245, 235, 210);
+      drawSamurai(bx + 1, hullY - 5, t, false, false);
+      caption(p, 0.0, 0.5, ["Kenji sailed into the dark, guided by the lighthouse."]);
+      caption(p, 0.5, 1.0, ["All night, the moon kept him company."]);
+    }),
+    chapter(forest, "V · home", (t, k, s, p) => {
+      const pp = clamp(p, 0, 1);
+      const walk = Math.max(0, pp - 0.62) * W * 0.7;
+      const kx = mix(-10, W * 0.5, smooth(0, 0.45, pp)) + walk;
+      const hx = W * 0.62 + walk;
+      const top = s.ground - 7;
+      drawSamurai(kx, top, t, pp < 0.45 || pp > 0.62);
+      ovSprite(BOY, hx, s.ground - 3, BOY_PAL);
+      const kix = hx + 10 + Math.sin(t * 1.2) * 2, kiy = H * 0.2 + Math.cos(t * 1.5) * 1.2;
+      for (let i = 1; i < 12; i++) {
+        const u = i / 12;
+        ovPut(mix(hx + 3, kix + 1, u), mix(s.ground - 2, kiy + 3, u) - Math.sin(u * Math.PI) * 1.5, ".", 230, 220, 200);
+      }
+      ovSprite(KITE, kix, kiy, KITE_PAL);
+      if (pp > 0.45 && pp < 0.62) { ovText(kx + 9, top - 1, "<3", 255, 110, 150); glow(kx + 10, top - 1, 4, 255, 90, 140, 0.5); }
+      caption(p, 0.0, 0.3, ["At sunset on the far shore, a red kite was dancing."]);
+      caption(p, 0.3, 0.55, ["\"Father! I only wanted to see the sea.\""]);
+      caption(p, 0.55, 0.8, ["Kenji laughed for the first time in years.", "Together, they walked home."]);
+      caption(p, 0.8, 1.0, ["~ THE END ~", "keep scrolling: the world goes on"]);
+    }),
+  ];
+
   const SCENES = [
-    ocean, forest, sakura, city, aurora, deep, cosmos,
+    ...story,
+    aurora, deep, cosmos, ocean, sakura, city, forest,
     dream("dream: ripples", 180, (x, y, t, r) => {
       const cx = W * (0.3 + 0.4 * r()), cy = H * (0.3 + 0.4 * r()), f1 = 0.3 + r() * 0.5, f2 = 0.2 + r() * 0.5;
       return Math.sin(Math.hypot(x - cx, (y - cy) * 2) * f1 - t * 2) + Math.sin(x * f2 * 0.2 + y * 0.1);
@@ -903,7 +1047,7 @@
 
   function renderScene(k, t, buf) {
     const sc = SCENES[k % SCENES.length];
-    OV_CH.fill(0); GL.fill(0);
+    OV_CH.fill(0); GL.fill(0); OV_DARK.fill(0);
     const st = sc.prep(t, k);
     for (let y = 0; y < H; y++) {
       if (sc.row) sc.row(y, st);
@@ -916,6 +1060,11 @@
         if (oc === 32) { buf.f[j] = buf.f[j + 1] = buf.f[j + 2] = 0; }
         else { buf.f[j] = ofr; buf.f[j + 1] = ofg; buf.f[j + 2] = ofb; }
         buf.b[j] = obr + GL[j]; buf.b[j + 1] = obg + GL[j + 1]; buf.b[j + 2] = obb + GL[j + 2];
+        if (OV_DARK[i]) {
+          const d = 1 - 0.78 * OV_DARK[i];
+          buf.b[j] *= d; buf.b[j + 1] *= d; buf.b[j + 2] *= d;
+          if (!OV_CH[i] && OV_DARK[i] > 0.5) { buf.ch[i] = 32; buf.f[j] = buf.f[j + 1] = buf.f[j + 2] = 0; }
+        }
       }
     }
   }

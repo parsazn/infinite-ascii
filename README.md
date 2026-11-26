@@ -6,6 +6,18 @@ Scroll down to travel through the scenes. Scroll up to rewind them, frame for fr
 
 **Live:** https://parsazn.github.io/infinite-ascii/
 
+## Story: The Samurai's Search
+
+The scroll opens with a short story in five chapters. The words type themselves in as you scroll.
+
+1. **Sunset**: old Kenji puts on his straw hat. His son Haru left at dawn and never came home.
+2. **Cherry hills**: Kenji calls his son's name and finds Haru's wooden sword under the old tree.
+3. **The town**: in the night rain, a noodle cook says the boy took a boat to the sea.
+4. **The crossing**: Kenji sails all night, guided by the lighthouse and the moon.
+5. **Home**: on the far shore a red kite is dancing. Haru only wanted to see the sea. Kenji laughs, and they walk home together.
+
+After "The End", the world goes on.
+
 ## Scenes
 
 1. **Moonlit sea**: sailboat, lighthouse beam, moon path, shooting stars
